@@ -1,0 +1,9 @@
+# The game's files, and everything made from them: never commit, never share.
+private/
+build/
+*.exe
+*.dll
+*.bik
+*.app/
+.DS_Store
+__pycache__/
