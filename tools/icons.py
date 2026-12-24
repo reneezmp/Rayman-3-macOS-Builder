@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Make the three app icons and build/pictures/icons.png from a title run.
-The title run is made by tools/icons.sh, which sets R3_TEXDUMP, R3_SHOTS and R3_DRAWLOG.
+The title run is made by tools/icons.sh, which sets PK_TEXDUMP, PK_SHOTS and PK_DRAWLOG.
 """
 import struct, zlib, math, os, re, subprocess, sys
 

@@ -1,21 +1,22 @@
 #!/bin/zsh
 # Make the Rayman 3.app bundle.  It never touches build/Rayman3-Test or the real
 # Application Support folder.
-# R3_GAME: installed game folder (default private/game)
-# R3_WINDOWS: the optional windows settings folder (default private/windows)
-# R3_BUILD: where rayman3 and the icons were made (default build)
-# R3_APP: where the app is written (default <build>/Rayman 3.app)
-# R3_CHIPS is passed to tools/build.sh.
+# PK_GAME: installed game folder (default private/game)
+# PK_WINDOWS: the optional windows settings folder (default private/windows)
+# PK_BUILD: where rayman3 and the icons were made (default build)
+# PK_APP: where the app is written (default <build>/Rayman 3.app)
+# PK_CHIPS is passed to tools/build.sh (default: both chips).
 set -e -o pipefail
 cd ${0:a:h:h}
 ROOT=$PWD
-GAME=${R3_GAME:-$ROOT/private/game}
+GAME=${PK_GAME:-$ROOT/private/game}
 GAME=${GAME:A}
-WINDOWS=${R3_WINDOWS:-$ROOT/private/windows}
+WINDOWS=${PK_WINDOWS:-$ROOT/private/windows}
 WINDOWS=${WINDOWS:A}
-BUILD=${R3_BUILD:-$ROOT/build}
+BUILD=${PK_BUILD:-$ROOT/build}
 BUILD=${BUILD:A}
-APP=${R3_APP:-$BUILD/Rayman 3.app}
+export PK_GAME=$GAME PK_BUILD=$BUILD PK_CHIPS=${PK_CHIPS:-arm64 x86_64}
+APP=${PK_APP:-$BUILD/Rayman 3.app}
 APP=${APP:A}
 /bin/zsh tools/build.sh
 rm -rf "$APP"
@@ -55,6 +56,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleVersion</key><string>1</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleLocalizations</key><array><string>en</string><string>fr</string><string>pt-BR</string></array>
   <key>NSHighResolutionCapable</key><true/>
   <key>LSApplicationCategoryType</key><string>public.app-category.games</string>
   <key>GCSupportsControllerUserInteraction</key><true/>

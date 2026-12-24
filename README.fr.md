@@ -43,12 +43,20 @@ Quand l’app vous convient, **Vider le dossier de travail** libère l’espace.
 - Pour reprendre des sauvegardes de la version Windows, choisissez **Importer des sauvegardes…** dans le menu Rayman 3.
 - Merci de ne pas partager l’app que vous créez : elle contient le jeu.
 
+## Nouveautés (23 décembre 2026)
+- Plus de lignes de couleur au bord des bandes noires, ni de couleur à côté des menus
+- Une sauvegarde importée dont le nom existe déjà est gardée à côté de l’ancienne, sous un nouveau nom (« ANNA2 »)
+- Les menus de l’app et les trophées parlent aussi portugais du Brésil
+- À l’intérieur, l’app utilise maintenant les mêmes éléments communs que notre [builder de Pharaoh](https://github.com/reneezmp/Pharaoh-macOS-Builder)
+
 ## Ce qui a été testé
 
 | Mac | macOS | Résultat |
 |---|---|---|
 | MacBook Air, M4 | 27 | fonctionne |
 | MacBook 12 pouces, 2017, Intel Core m3 | 14 (avec OpenCore Legacy Patcher) | fonctionne |
+
+Le résultat du MacBook date de la première version. La nouvelle a été jouée sur le MacBook Air ; sa partie Intel y a aussi passé nos vérifications automatiques.
 
 macOS 11, 12 et 13 devraient convenir, mais personne ne les a encore essayés. Personne n’a encore joué à cette version du début à la fin non plus.
 Si vous faites l’un ou l’autre, dites-le dans une « issue », même si tout s’est bien passé.

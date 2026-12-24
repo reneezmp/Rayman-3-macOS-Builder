@@ -1,6 +1,6 @@
-/* Rayman 3 macOS Builder: the window in front of builder/build.py. The messages it reads are described at the top of build.py.
-   Test hooks: R3_BUILDER_SHOT=<folder> draws every state to PNG (no window); R3_BUILDER_AUTO=<installer>[;cancel-after=<s>]
-   runs the engine with no window and prints the states. Build: clang -fobjc-arc -Wall -mmacosx-version-min=11.0 -framework Cocoa */
+/* The builder's window in front of builder/build.py. The messages it reads are described at the top of build.py.
+   Test hooks: PK_BUILDER_SHOT=<folder> draws every state to PNG (no window); PK_BUILDER_AUTO=<installer>[;cancel-after=<s>]
+   runs the engine with no window and prints the states. Build: clang -fobjc-arc -Wall -mmacosx-version-min=11.0 -framework Cocoa, together with the game's scene.m */
 #import <Cocoa/Cocoa.h>
 #include <errno.h>
 #include <math.h>
@@ -11,14 +11,18 @@
 #include <strings.h>
 #include <unistd.h>
 
-#define R3_NAME @"Rayman 3 macOS Builder"
+#include "scene.h"
+
+static NSDictionary *game;                                    /* builder/game.plist */
+#define BUILDER_NAME ((NSString *)game[@"Builder"])
+#define NAMED(en, fr) [T(en, fr) stringByReplacingOccurrencesOfString:@"{name}" withString:game[@"Name"]]
 
 static int french;
 static NSString *T(NSString *en, NSString *fr) { return french ? fr : en; }
 
-/* R3_BUILDER_LANG=en|fr, otherwise French when the first preferred language starts with "fr". */
+/* PK_BUILDER_LANG=en|fr, otherwise French when the first preferred language starts with "fr". */
 static int pick_french(void) {
-  const char *l = getenv("R3_BUILDER_LANG");
+  const char *l = getenv("PK_BUILDER_LANG");
   if (l && !strcasecmp(l, "fr")) return 1;
   if (l && !strcasecmp(l, "en")) return 0;
   return [[NSLocale preferredLanguages].firstObject hasPrefix:@"fr"];
@@ -84,11 +88,11 @@ static NSString *join_from(NSArray *f, NSUInteger from, NSUInteger to) {
 }
 
 /* The drop area: one installer or one folder, highlighted while something is dragged over it. */
-@interface R3DropView : NSView
+@interface BuilderDropView : NSView
 @property(copy) void (^onDrop)(NSString *path);
 @property BOOL lit;
 @end
-@implementation R3DropView
+@implementation BuilderDropView
 - (instancetype)initWithFrame:(NSRect)f {
   self = [super initWithFrame:f];
   [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
@@ -137,8 +141,8 @@ static NSString *join_from(NSArray *f, NSUInteger from, NSUInteger to) {
 }
 @end
 
-/* The picture at the top, all drawn here: night at the start of the work, sunrise at its end (t from 0 to 1). */
-static NSColor *mix(CGFloat t, unsigned a, unsigned b) {
+/* The picture at the top is the game's own (scene.m): t goes from 0 at the start of the work to 1 at its end. These help to draw it. */
+NSColor *mix(CGFloat t, unsigned a, unsigned b) {
   CGFloat c[3];
   for (int i = 0; i < 3; i++) {
     CGFloat x = (a >> (16 - 8 * i) & 255) / 255.0, y = (b >> (16 - 8 * i) & 255) / 255.0;
@@ -146,66 +150,18 @@ static NSColor *mix(CGFloat t, unsigned a, unsigned b) {
   }
   return [NSColor colorWithSRGBRed:c[0] green:c[1] blue:c[2] alpha:1];
 }
-static void glow(NSPoint p, CGFloat radius, NSColor *c, CGFloat strength) {
+void glow(NSPoint p, CGFloat radius, NSColor *c, CGFloat strength) {
   NSGradient *g = [[NSGradient alloc] initWithStartingColor:[c colorWithAlphaComponent:strength] endingColor:[c colorWithAlphaComponent:0]];
   [g drawFromCenter:p radius:0 toCenter:p radius:radius options:0];
 }
-static void disc(NSPoint p, CGFloat radius, NSColor *c) {
+void disc(NSPoint p, CGFloat radius, NSColor *c) {
   [c setFill];
   [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(p.x - radius, p.y - radius, 2 * radius, 2 * radius)] fill];
 }
-static CGFloat ridge(int layer, CGFloat x) {          /* the height of a hill, x and the result as parts of the picture */
-  static const CGFloat base[] = {0.40, 0.27, 0.13}, amp[] = {0.085, 0.075, 0.05}, freq[] = {7.0, 9.5, 6.0}, shift[] = {0.6, 2.5, 4.4};
-  return base[layer] + amp[layer] * sin(freq[layer] * x + shift[layer]) + amp[layer] * 0.4 * sin(2.3 * freq[layer] * x + layer);
-}
-static void draw_scene(NSRect b, CGFloat t) {
-  CGFloat w = b.size.width, h = b.size.height, u = h / 180;
+static void picture(NSRect b, CGFloat t) {
   [NSGraphicsContext saveGraphicsState];
   NSRectClip(b);
-  NSGradient *sky = [[NSGradient alloc] initWithColors:@[mix(t, 0x4b3f7a, 0xffc27a), mix(t, 0x272c5e, 0xe98a8f), mix(t, 0x10163a, 0x3f6fb5)]];
-  [sky drawInRect:b angle:90];
-  unsigned seed = 12345;
-  for (int i = 0; i < 46; i++) {
-    seed = seed * 1103515245u + 12345u; CGFloat x = (seed >> 16 & 1023) / 1023.0;
-    seed = seed * 1103515245u + 12345u; CGFloat y = 0.45 + 0.55 * (seed >> 16 & 1023) / 1023.0;
-    disc(NSMakePoint(NSMinX(b) + x * w, NSMinY(b) + y * h), (0.5 + (i % 4) * 0.22) * u,
-      [NSColor colorWithWhite:1 alpha:(0.35 + 0.15 * (i % 4)) * (1 - t)]);
-  }
-  NSPoint sun = NSMakePoint(NSMinX(b) + 0.88 * w, NSMinY(b) + (0.30 + 0.36 * t) * h);
-  glow(sun, 110 * u, mix(t, 0xffd9a0, 0xfff0b8), 0.30 + 0.45 * t);
-  disc(sun, 21 * u, mix(t, 0xffe2b0, 0xfff6d8));
-  static const unsigned night[] = {0x2f3a6e, 0x1c2c52, 0x0f1c38}, day[] = {0x6d86a8, 0x3f7a72, 0x1f5550};
-  for (int l = 0; l < 3; l++) {
-    NSBezierPath *hill = [NSBezierPath bezierPath];
-    [hill moveToPoint:NSMakePoint(NSMinX(b), NSMinY(b))];
-    for (int i = 0; i <= 90; i++) [hill lineToPoint:NSMakePoint(NSMinX(b) + w * i / 90, NSMinY(b) + h * ridge(l, i / 90.0))];
-    [hill lineToPoint:NSMakePoint(NSMaxX(b), NSMinY(b))];
-    [hill closePath];
-    [mix(t, night[l], day[l]) setFill];
-    [hill fill];
-    if (l == 0) continue;
-    for (int i = 0; i < 13; i++) {                      /* fir trees, in the colour of their hill */
-      CGFloat x = (i + 0.5 + 0.35 * sin(i * 5.1 + l)) / 13, size = (l == 1 ? 15 : 24) * (0.75 + 0.4 * fabs(sin(i * 2.7 + l))) * u;
-      if (l == 2 && i % 3 == 1) continue;
-      NSPoint f = NSMakePoint(NSMinX(b) + x * w, NSMinY(b) + ridge(l, x) * h - 2 * u);
-      NSBezierPath *fir = [NSBezierPath bezierPath];
-      for (int k = 0; k < 3; k++) {
-        CGFloat y0 = f.y + size * 0.28 * k, half = size * (0.34 - 0.08 * k);
-        [fir moveToPoint:NSMakePoint(f.x - half, y0)];
-        [fir lineToPoint:NSMakePoint(f.x + half, y0)];
-        [fir lineToPoint:NSMakePoint(f.x, y0 + size * 0.5)];
-        [fir closePath];
-      }
-      [fir fill];
-    }
-  }
-  for (int i = 0; i < 12; i++) {                        /* fireflies */
-    CGFloat x = 0.04 + 0.92 * fmod(i * 0.381966 + 0.13, 1.0), y = 0.10 + 0.24 * fmod(i * 0.618 + 0.4, 1.0);
-    NSPoint f = NSMakePoint(NSMinX(b) + x * w, NSMinY(b) + y * h);
-    NSColor *c = mix(0, 0xffe58a, 0);
-    glow(f, 8 * u, c, 0.55 * (1 - 0.6 * t));
-    disc(f, 1.4 * u, [c colorWithAlphaComponent:1 - 0.5 * t]);
-  }
+  draw_scene(b, t);
   [NSGraphicsContext restoreGraphicsState];
 }
 static NSFont *rounded(CGFloat size, NSFontWeight weight) {
@@ -214,26 +170,26 @@ static NSFont *rounded(CGFloat size, NSFontWeight weight) {
   return d ? [NSFont fontWithDescriptor:d size:size] : f;
 }
 
-@interface R3Scene : NSView
+@interface BuilderScene : NSView
 @property(nonatomic) CGFloat time;
 @end
-@implementation R3Scene
+@implementation BuilderScene
 - (void)setTime:(CGFloat)t { _time = t; [self setNeedsDisplay:YES]; }
 - (BOOL)isAccessibilityElement { return YES; }
 - (NSAccessibilityRole)accessibilityRole { return NSAccessibilityStaticTextRole; }
-- (id)accessibilityValue { return [NSString stringWithFormat:@"%@, %@", R3_NAME, T(@"Unofficial", @"Non officiel")]; }
+- (id)accessibilityValue { return [NSString stringWithFormat:@"%@, %@", BUILDER_NAME, T(@"Unofficial", @"Non officiel")]; }
 - (BOOL)mouseDownCanMoveWindow { return YES; }
 - (void)drawRect:(NSRect)dirty {
   (void)dirty;
   NSRect b = self.bounds;
-  draw_scene(b, self.time);
+  picture(b, self.time);
   NSShadow *sh = [NSShadow new];
   sh.shadowColor = [NSColor colorWithWhite:0 alpha:0.45];
   sh.shadowBlurRadius = 8;
   sh.shadowOffset = NSMakeSize(0, -1);
   NSDictionary *big = @{NSFontAttributeName: rounded(29, NSFontWeightBold), NSForegroundColorAttributeName: NSColor.whiteColor, NSShadowAttributeName: sh};
-  NSSize z = [R3_NAME sizeWithAttributes:big];
-  [R3_NAME drawAtPoint:NSMakePoint(NSMidX(b) - z.width / 2, NSMaxY(b) - 84) withAttributes:big];
+  NSSize z = [BUILDER_NAME sizeWithAttributes:big];
+  [BUILDER_NAME drawAtPoint:NSMakePoint(NSMidX(b) - z.width / 2, NSMaxY(b) - 84) withAttributes:big];
   NSString *tag = T(@"Unofficial", @"Non officiel");
   NSDictionary *small = @{NSFontAttributeName: rounded(11, NSFontWeightSemibold), NSForegroundColorAttributeName: NSColor.whiteColor};
   z = [tag sizeWithAttributes:small];
@@ -245,10 +201,10 @@ static NSFont *rounded(CGFloat size, NSFontWeight weight) {
 @end
 
 /* The progress bar: thicker and rounder than the system's. */
-@interface R3Bar : NSView
+@interface BuilderBar : NSView
 @property(nonatomic) double value;
 @end
-@implementation R3Bar
+@implementation BuilderBar
 - (void)setValue:(double)v { _value = v; [self setNeedsDisplay:YES]; }
 - (NSSize)intrinsicContentSize { return NSMakeSize(NSViewNoIntrinsicMetric, 12); }
 - (BOOL)isAccessibilityElement { return YES; }
@@ -262,7 +218,7 @@ static NSFont *rounded(CGFloat size, NSFontWeight weight) {
   [[NSBezierPath bezierPathWithRoundedRect:b xRadius:rad yRadius:rad] fill];
   NSRect f = b;
   f.size.width = MAX(b.size.height, b.size.width * self.value / 100);
-  NSGradient *g = [[NSGradient alloc] initWithStartingColor:mix(0, 0xf2994a, 0) endingColor:mix(0, 0xf6c453, 0)];
+  NSGradient *g = [[NSGradient alloc] initWithStartingColor:mix(0, scene_accent[0], 0) endingColor:mix(0, scene_accent[1], 0)];
   [g drawInBezierPath:[NSBezierPath bezierPathWithRoundedRect:f xRadius:rad yRadius:rad] angle:0];
 }
 @end
@@ -273,7 +229,7 @@ static NSImage *dock_icon(void) {
     NSRect b = NSInsetRect(r, 50, 50);
     [NSGraphicsContext saveGraphicsState];
     [[NSBezierPath bezierPathWithRoundedRect:b xRadius:92 yRadius:92] addClip];
-    draw_scene(b, 0.55);
+    picture(b, 0.55);
     [NSGraphicsContext restoreGraphicsState];
     NSImage *h = [[NSImage imageWithSystemSymbolName:@"hammer.fill" accessibilityDescription:nil]
       imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:170 weight:NSFontWeightSemibold]];
@@ -289,9 +245,9 @@ static NSImage *dock_icon(void) {
 }
 
 /* The window's background: the system's window colour, light or dark. */
-@interface R3Root : NSView
+@interface BuilderRoot : NSView
 @end
-@implementation R3Root
+@implementation BuilderRoot
 - (void)drawRect:(NSRect)r {
   (void)r;
   [NSColor.windowBackgroundColor setFill];
@@ -302,10 +258,10 @@ static NSImage *dock_icon(void) {
 enum { WIDTH = 600, HEIGHT = 520, SCENE = 180, INSIDE = 520 };
 enum { W_WELCOME, W_WORKING, W_DONE, W_ERROR };
 
-@interface R3Controller : NSObject <NSApplicationDelegate, NSWindowDelegate>
+@interface BuilderController : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @property(strong) NSWindow *win;
 @property(strong) NSView *root;
-@property(strong) R3Scene *scene;
+@property(strong) BuilderScene *scene;
 @property(strong) NSView *page;
 @property int winState;
 /* welcome */
@@ -315,7 +271,7 @@ enum { W_WELCOME, W_WORKING, W_DONE, W_ERROR };
 @property(strong) NSButton *checkBox;
 /* working */
 @property(strong) NSTextField *stepCount, *stepTitle, *timeLabel, *percentLabel;
-@property(strong) R3Bar *bar;
+@property(strong) BuilderBar *bar;
 @property(strong) NSButton *cancelButton;
 @property double progress;
 @property int stepN, stepTotal;
@@ -348,7 +304,7 @@ enum { W_WELCOME, W_WORKING, W_DONE, W_ERROR };
 @property double autoCancel;
 @end
 
-@implementation R3Controller
+@implementation BuilderController
 
 - (void)say:(NSString *)s {
   if (self.autoMode) { printf("%s\n", s.UTF8String); fflush(stdout); }
@@ -359,13 +315,13 @@ enum { W_WELCOME, W_WORKING, W_DONE, W_ERROR };
     styleMask:(NSWindowStyleMaskFullSizeContentView | NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable)
     backing:NSBackingStoreBuffered defer:NO];
   self.win.releasedWhenClosed = NO;
-  self.win.title = R3_NAME;
+  self.win.title = BUILDER_NAME;
   self.win.delegate = self;
-  self.root = [R3Root new];
+  self.root = [BuilderRoot new];
   self.win.titlebarAppearsTransparent = YES;         /* the picture goes up to the top edge */
   self.win.titleVisibility = NSWindowTitleHidden;
   self.win.contentView = self.root;
-  self.scene = [R3Scene new];
+  self.scene = [BuilderScene new];
   self.scene.translatesAutoresizingMaskIntoConstraints = NO;
   [self.root addSubview:self.scene];
   [NSLayoutConstraint activateConstraints:@[
@@ -377,11 +333,11 @@ enum { W_WELCOME, W_WORKING, W_DONE, W_ERROR };
 
 - (void)buildMenu {
   NSMenu *bar = [NSMenu new];
-  NSMenu *app = [[NSMenu alloc] initWithTitle:R3_NAME];
-  [app addItemWithTitle:T(@"About Rayman 3 macOS Builder", @"À propos de Rayman 3 macOS Builder") action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
+  NSMenu *app = [[NSMenu alloc] initWithTitle:BUILDER_NAME];
+  [app addItemWithTitle:[T(@"About ", @"À propos de ") stringByAppendingString:BUILDER_NAME] action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
   [app addItem:[NSMenuItem separatorItem]];
-  [app addItemWithTitle:T(@"Quit Rayman 3 macOS Builder", @"Quitter Rayman 3 macOS Builder") action:@selector(terminate:) keyEquivalent:@"q"];
-  NSMenuItem *appItem = [[NSMenuItem alloc] initWithTitle:R3_NAME action:nil keyEquivalent:@""];
+  [app addItemWithTitle:[T(@"Quit ", @"Quitter ") stringByAppendingString:BUILDER_NAME] action:@selector(terminate:) keyEquivalent:@"q"];
+  NSMenuItem *appItem = [[NSMenuItem alloc] initWithTitle:BUILDER_NAME action:nil keyEquivalent:@""];
   appItem.submenu = app;
   [bar addItem:appItem];
   NSMenu *edit = [[NSMenu alloc] initWithTitle:T(@"Edit", @"Édition")];
@@ -413,7 +369,7 @@ enum { W_WELCOME, W_WORKING, W_DONE, W_ERROR };
   NSTextField *intro = text_label(T(@"Turn your own GOG copy of the game into a real Mac app.",
     @"Transformez votre propre copie GOG du jeu en une vraie app Mac."), 15, NSFontWeightMedium, NSColor.labelColor);
 
-  R3DropView *drop = [[R3DropView alloc] initWithFrame:NSZeroRect];
+  BuilderDropView *drop = [[BuilderDropView alloc] initWithFrame:NSZeroRect];
   NSString *dropText = T(@"Drop the installer or the game folder here", @"Déposez ici le programme d’installation ou le dossier du jeu");
   NSString *chosen = self.source.lastPathComponent;
   drop.accessibilityLabel = chosen ? [NSString stringWithFormat:@"%@. %@", chosen, dropText] : dropText;
@@ -428,7 +384,7 @@ enum { W_WELCOME, W_WORKING, W_DONE, W_ERROR };
   NSButton *choose = [NSButton buttonWithTitle:chosen ? T(@"Choose another…", @"Choisir un autre…") : T(@"Choose…", @"Choisir…")
     target:self action:@selector(choose:)];
   NSStackView *inner = stack(@[chosen ? symbol(@"checkmark.circle.fill", 30, NSColor.systemGreenColor)
-    : symbol(@"arrow.down.doc", 30, mix(0, 0xf2994a, 0)), name, choose], NSUserInterfaceLayoutOrientationVertical, 8);
+    : symbol(@"arrow.down.doc", 30, mix(0, scene_accent[0], 0)), name, choose], NSUserInterfaceLayoutOrientationVertical, 8);
   [drop addSubview:inner];
   [NSLayoutConstraint activateConstraints:@[
     [drop.widthAnchor constraintEqualToConstant:INSIDE], [drop.heightAnchor constraintEqualToConstant:128],
@@ -437,8 +393,8 @@ enum { W_WELCOME, W_WORKING, W_DONE, W_ERROR };
 
   /* One line below: where to find the installer, or what has just happened. */
   self.noticeLabel = text_label(self.notice.length ? self.notice
-    : T(@"Where to find it: gog.com › your library › Rayman 3 › offline installer",
-        @"Où le trouver\u00a0: gog.com › votre bibliothèque › Rayman 3 › programme d’installation hors ligne"),
+    : [T(@"Where to find it: gog.com › your library › {shop} › offline installer",
+        @"Où le trouver\u00a0: gog.com › votre bibliothèque › {shop} › programme d’installation hors ligne") stringByReplacingOccurrencesOfString:@"{shop}" withString:game[@"ShopName"]],
     11, self.notice.length ? NSFontWeightSemibold : NSFontWeightRegular, NSColor.secondaryLabelColor);
 
   /* The engine builds for the chip it runs on; the box adds the other one. */
@@ -482,7 +438,7 @@ enum { W_WELCOME, W_WORKING, W_DONE, W_ERROR };
   self.stepCount = text_label(@"", 12, NSFontWeightMedium, NSColor.secondaryLabelColor);
   self.stepTitle = text_label(@"", 18, NSFontWeightSemibold, NSColor.labelColor);
   self.stepTitle.font = rounded(18, NSFontWeightSemibold);
-  self.bar = [R3Bar new];
+  self.bar = [BuilderBar new];
   self.bar.accessibilityLabel = T(@"Progress", @"Progression");
   self.bar.translatesAutoresizingMaskIntoConstraints = NO;
   [self.bar.widthAnchor constraintEqualToConstant:INSIDE - 40].active = YES;
@@ -526,10 +482,10 @@ enum { W_WELCOME, W_WORKING, W_DONE, W_ERROR };
 
 - (NSView *)donePage {
   self.scene.time = 1;
-  NSTextField *title = text_label(T(@"Rayman 3 is ready.", @"Rayman 3 est prêt."), 24, NSFontWeightBold, NSColor.labelColor);
+  NSTextField *title = text_label(NAMED(@"{name} is ready.", @"{name} est prêt."), 24, NSFontWeightBold, NSColor.labelColor);
   title.font = rounded(24, NSFontWeightBold);
   self.pathLabel = text_label([self.appPath stringByAbbreviatingWithTildeInPath], 12, NSFontWeightRegular, NSColor.secondaryLabelColor);
-  NSButton *open = main_button(T(@"Open Rayman 3", @"Ouvrir Rayman 3"), self, @selector(openApp:));
+  NSButton *open = main_button(NAMED(@"Open {name}", @"Ouvrir {name}"), self, @selector(openApp:));
   NSButton *show = [NSButton buttonWithTitle:T(@"Show in Finder", @"Afficher dans le Finder") target:self action:@selector(showInFinder:)];
   show.controlSize = NSControlSizeLarge;
   NSStackView *row = stack(@[open, show], NSUserInterfaceLayoutOrientationHorizontal, 10);
@@ -592,7 +548,7 @@ enum { W_WELCOME, W_WORKING, W_DONE, W_ERROR };
 - (void)showWelcome {
   self.winState = W_WELCOME;
   [self showPage:[self welcomePage]];
-  self.win.title = R3_NAME;
+  self.win.title = BUILDER_NAME;
 }
 
 - (void)showWorking {
@@ -758,10 +714,10 @@ enum { W_WELCOME, W_WORKING, W_DONE, W_ERROR };
 
 - (void)launch:(NSArray *)args {
   NSDictionary *env0 = [NSProcessInfo processInfo].environment;
-  NSString *root = env0[@"R3_BUILDER_ROOT"];
-  NSString *engine = env0[@"R3_BUILDER_ENGINE"] ?: (root ? [root stringByAppendingPathComponent:@"builder/build.py"] : nil);
+  NSString *root = env0[@"PK_BUILDER_ROOT"];
+  NSString *engine = env0[@"PK_BUILDER_ENGINE"] ?: (root ? [root stringByAppendingPathComponent:@"builder/build.py"] : nil);
   NSMutableDictionary *env = [env0 mutableCopy];
-  env[@"R3_BUILDER_LANG"] = french ? @"fr" : @"en";
+  env[@"PK_BUILDER_LANG"] = french ? @"fr" : @"en";
   self.details = [NSMutableString new];
   self.outBuf = [NSMutableData new];
   self.errBuf = [NSMutableData new];
@@ -789,7 +745,7 @@ enum { W_WELCOME, W_WORKING, W_DONE, W_ERROR };
     dispatch_async(dispatch_get_main_queue(), ^{ [self taskEnded:st]; });
   };
   NSError *err = nil;
-  if (!engine) err = [NSError errorWithDomain:R3_NAME code:1 userInfo:@{NSLocalizedDescriptionKey: @"R3_BUILDER_ROOT is not set"}];
+  if (!engine) err = [NSError errorWithDomain:BUILDER_NAME code:1 userInfo:@{NSLocalizedDescriptionKey: @"PK_BUILDER_ROOT is not set"}];
   if (err || ![t launchAndReturnError:&err]) {
     self.readers = 0;
     self.taskEnded = YES;
@@ -994,13 +950,13 @@ static NSBitmapImageRep *snapshot(NSView *v) {
   return rep;
 }
 
-static void show_sample(R3Controller *c, int which) {
+static void show_sample(BuilderController *c, int which) {
   c.progress = 40;
   c.stepN = 3;
   c.stepTotal = 7;
   c.stepText = T(@"Translating the game code. This takes a few minutes.", @"Traduction du code du jeu. Cela prend quelques minutes.");
   c.started = [NSDate dateWithTimeIntervalSinceNow:-42];
-  c.appPath = [NSHomeDirectory() stringByAppendingPathComponent:@"Applications/Rayman 3.app"];
+  c.appPath = [NSHomeDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"Applications/%@.app", game[@"Name"]]];
   c.doneBytes = 3400000000LL;
   c.details = [NSMutableString stringWithString:T(@"STEP\t3\t7\ttranslate\tTranslating the game code.\n",
     @"STEP\t3\t7\ttranslate\tTraduction du code du jeu.\n")];
@@ -1009,7 +965,7 @@ static void show_sample(R3Controller *c, int which) {
     case 6:                      /* the installer is chosen: it must wait for the button */
       [c sourceChosen:@"/private/tmp"];
       if (c.task || c.winState != W_WELCOME) { fprintf(stderr, "the build started by itself\n"); exit(1); }
-      c.source = @"/x/setup_rayman_3_-_hoodlum_havoc_1.0.0_(22189).exe";
+      c.source = [@"/x/" stringByAppendingString:game[@"InstallerExample"]];
       [c showWelcome];
       break;
     case 1: [c showWorking]; break;
@@ -1041,7 +997,7 @@ static int run_shot(NSString *dir) {
   for (int f = 0; f < 2; f++) for (int d = 0; d < 2; d++) {
     french = f;
     for (int s = 0; s < 7; s++) {
-      R3Controller *c = [R3Controller new];
+      BuilderController *c = [BuilderController new];
       [c makeWindow];
       c.win.appearance = [NSAppearance appearanceNamed:d ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
       show_sample(c, s);
@@ -1085,14 +1041,17 @@ int main(int argc, const char *argv[]) {
   @autoreleasepool {
     signal(SIGPIPE, SIG_IGN);
     french = pick_french();
+    const char *root = getenv("PK_BUILDER_ROOT");
+    if (root) game = [NSDictionary dictionaryWithContentsOfFile:[@(root) stringByAppendingPathComponent:@"builder/game.plist"]];
+    if (!game) { fprintf(stderr, "start this with start.sh: PK_BUILDER_ROOT does not lead to builder/game.plist\n"); return 1; }
     NSApplication *app = [NSApplication sharedApplication];
-    const char *shot = getenv("R3_BUILDER_SHOT");
+    const char *shot = getenv("PK_BUILDER_SHOT");
     if (shot) {
       int code = run_shot([NSString stringWithUTF8String:shot]);
       return code;
     }
-    R3Controller *c = [R3Controller new];
-    const char *auto_env = getenv("R3_BUILDER_AUTO");
+    BuilderController *c = [BuilderController new];
+    const char *auto_env = getenv("PK_BUILDER_AUTO");
     if (auto_env) {
       NSArray *parts = [[NSString stringWithUTF8String:auto_env] componentsSeparatedByString:@";"];
       c.autoMode = YES;

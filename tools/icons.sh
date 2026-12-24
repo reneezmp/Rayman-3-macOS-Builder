@@ -1,17 +1,17 @@
 #!/bin/zsh
 # Make {1,2,3}.icns and icons.png from the game's title.
-# R3_GAME and R3_WINDOWS say where the game is; R3_BUILD says where to work.
+# PK_GAME and PK_WINDOWS say where the game is; PK_BUILD says where to work.
 # It never touches the owner's folders or build/Rayman3-Test.
 set -e -o pipefail
 cd ${0:a:h:h}
 ROOT=$PWD
-GAME=${R3_GAME:-$ROOT/private/game}
+GAME=${PK_GAME:-$ROOT/private/game}
 GAME=${GAME:A}
-WINDOWS=${R3_WINDOWS:-$ROOT/private/windows}
+WINDOWS=${PK_WINDOWS:-$ROOT/private/windows}
 WINDOWS=${WINDOWS:A}
-BUILD=${R3_BUILD:-$ROOT/build}
+BUILD=${PK_BUILD:-$ROOT/build}
 BUILD=${BUILD:A}
-/bin/zsh tools/build.sh >/dev/null
+PK_CHIPS=${PK_CHIPS:-arm64 x86_64} /bin/zsh tools/build.sh >/dev/null
 work="$BUILD/icons-work"
 rm -rf "$work"
 mkdir -p "$work/tex" "$work/shots" "$BUILD/pictures/icons"
@@ -35,9 +35,9 @@ Language=English
 UBI
 fi
 host=$(uname -m)
-( arch -$host env R3_HIDDEN=1 R3_NOVIDEO=1 R3_CLOCK=17 R3_PICTURES=526 \
-    R3_WINDOW=1280x832 R3_DRAWLOG=525,525 \
-    R3_TEXDUMP="$work/tex" R3_SHOTS="$work/shots" R3_SHOT_AT=525 \
+( arch -$host env PK_OWNER= PK_HIDDEN=1 PK_NOVIDEO=1 PK_CLOCK=17 PK_PICTURES=526 \
+    PK_WINDOW=1280x832 PK_DRAWLOG=525,525 \
+    PK_TEXDUMP="$work/tex" PK_SHOTS="$work/shots" PK_SHOT_AT=525 \
     "$BUILD/rayman3" "$work/game" > "$work/title.log" 2>&1 )
 /usr/bin/python3 "$ROOT/tools/icons.py" "$work" "$BUILD/pictures"
 rm -rf "$work"

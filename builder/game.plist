@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- What the kit's builder must know about Rayman 3. The Id keeps the work folder and the diary of the earlier builder. -->
+<plist version="1.0"><dict>
+  <key>Name</key><string>Rayman 3</string>
+  <key>OfNameFrench</key><string>de Rayman 3</string>
+  <key>ShopName</key><string>Rayman 3</string>
+  <key>Builder</key><string>Rayman 3 macOS Builder</string>
+  <key>Id</key><string>r3</string>
+  <key>BundleId</key><string>local.rayman3.port</string>
+  <key>Program</key><string>rayman3</string>
+  <key>InstallerPrefix</key><string>setup_rayman_3</string>
+  <key>InstallerExample</key><string>setup_rayman_3_-_hoodlum_havoc_1.0.0_(22189).exe</string>
+  <key>Version</key><string>1.0.0 (build 22189)</string>
+  <key>Translated</key><array><string>Rayman3.exe</string><string>binkw32.dll</string></array>
+  <key>MayDiffer</key><array><string>language.ini</string></array>
+  <key>SpaceGB</key><integer>5</integer>
+  <!-- PK_NOVIDEO counts by being there, so the run with videos leaves it out. -->
+  <key>Trials</key><array>
+    <dict><key>PK_CLOCK</key><string>17</string><key>PK_PICTURES</key><string>300</string><key>PK_NOVIDEO</key><string>1</string></dict>
+    <dict><key>PK_CLOCK</key><string>17</string><key>PK_PICTURES</key><string>300</string></dict>
+  </array>
+</dict></plist>

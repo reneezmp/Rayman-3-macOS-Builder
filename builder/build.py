@@ -1,5 +1,6 @@
 #!/usr/bin/python3
-"""Make Rayman 3.app from the owner's own GOG installer (or installed game folder), on this Mac.
+"""Make a game's Mac app from the owner's own GOG installer (or installed game folder), on this Mac.
+Everything about the game is beside this file: game.plist, files.txt, expected.txt (see docs/BUILDER.md of PortKit).
 
 How build.py talks to the window (this text goes at the top of builder/build.py).
   /usr/bin/python3 -I builder/build.py [--machine] [--both-chips] [--output <folder>] <installer or folder>
@@ -16,46 +17,48 @@ Exit codes: 0 done, 1 error, 130 cancelled. <text> is ready to show, already in 
 Error codes: tools license macos space source-missing source-kind source-damaged source-version source-incomplete dest translation compile trial busy internal
 ("busy": another builder is working in the same work folder.)
 Environment, also used by the tests:
-  R3_BUILDER_LANG=en|fr     otherwise the first preferred macOS language: French if it starts with "fr", else English
-  R3_BUILDER_WORK=<folder>  instead of ~/Library/Caches/r3-builder
-  R3_BUILDER_LOG=<file>     instead of ~/Library/Logs/r3-builder.log
-  R3_BUILDER_DEST=<folder>  instead of /Applications then ~/Applications (--output wins)
-  R3_BUILDER_TRASH=<folder> instead of the real Trash
-  R3_BUILDER_TEST=disk|dest|tools|license|running   pretend: no space, destination not writable, no tools, licence not accepted, game open
+  PK_BUILDER_LANG=en|fr     otherwise the first preferred macOS language: French if it starts with "fr", else English
+  PK_BUILDER_WORK=<folder>  instead of ~/Library/Caches/<id>-builder
+  PK_BUILDER_LOG=<file>     instead of ~/Library/Logs/<id>-builder.log
+  PK_BUILDER_DEST=<folder>  instead of /Applications then ~/Applications (--output wins)
+  PK_BUILDER_TRASH=<folder> instead of the real Trash
+  PK_BUILDER_TEST=disk|dest|tools|license|running   pretend: no space, destination not writable, no tools, licence not accepted, game open
 
 Other things: the work folder keeps the unpacked game (game), the compiled files (build), the app (app),
-a throwaway HOME for the test run (try) and a lock. The owner's folder ~/Library/Application Support/Rayman 3
+a throwaway HOME for the test run (try) and a lock. The owner's folder ~/Library/Application Support/<game>
 is never read or written. Nothing in the installer or the game folder is ever changed.
 """
-import argparse, fcntl, hashlib, lzma, os, platform, plistlib, re, shlex, shutil, signal, stat, struct, subprocess, sys, threading, time, traceback, zlib, glob
+import argparse, fcntl, glob, hashlib, importlib.util, os, platform, plistlib, re, shlex, shutil, signal, stat, struct, subprocess, sys, threading, time, traceback
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HOME = os.path.expanduser('~')
 ENV = os.environ
-TEST = ENV.get('R3_BUILDER_TEST', '')
-BUNDLE_ID = 'local.rayman3.port'
-APP_NAME = 'Rayman 3.app'
-NEW_TMP = '.r3-builder-new.app'
-OLD_TMP = '.r3-builder-old.app'
+TEST = ENV.get('PK_BUILDER_TEST', '')
+BUILDER = os.path.join(ROOT, 'builder')
+with open(os.path.join(BUILDER, 'game.plist'), 'rb') as _f:
+    G = plistlib.load(_f)
+NAME, ID, PROGRAM, BUNDLE_ID = G['Name'], G['Id'], G['Program'], G['BundleId']
+APP_NAME = NAME + '.app'
+NEW_TMP = '.%s-builder-new.app' % ID
+OLD_TMP = '.%s-builder-old.app' % ID
+_spec = importlib.util.spec_from_file_location('inno', os.path.join(BUILDER, 'inno.py'))     # -I leaves our own folder out of the search
+inno = importlib.util.module_from_spec(_spec)
+sys.dont_write_bytecode = True
+_spec.loader.exec_module(inno)
+Bad = inno.Bad
 GB = 1 << 30
 STEPS = ['check', 'unpack', 'translate', 'compile', 'pack', 'try', 'deliver']
 STEP_NO = {k: i + 1 for i, k in enumerate(STEPS)}
 PROG = {'check': 1, 'unpack': 2, 'translate': 12, 'compile': 24, 'pack': 84, 'try': 90, 'deliver': 96}
-KNOWN = ('game', 'game.new', 'build', 'runtime', 'app', 'try')
+KNOWN = ('game', 'game.new', 'build', 'app', 'try', 'runtime')      # runtime: a link that an earlier builder left
 KEPT = ('lock', 'children', 'window', '.DS_Store')          # the window runs from here (start.sh)
-EXE_SHA = '64deefd3a7b14a32124aa9b31ebba84e1a7c9a4a54ee40d9b65b4043ff1be15c'
-DLL_SHA = '56fdf5e59562a946d140ad564ba2e843a7df7322f02f9cdf65ca15462972d43f'
-INNO_MAGIC = b'rDlPtS\xcd\xe6\xd7\x7b\x0b\x2a'
-INNO_NAME = b'Inno Setup Setup Data (5.5.7) (u)'
-RX_INNO = re.compile(r"after_install\('([0-9a-f]{32})', \d+, \d+\)|before_install\('([0-9a-f]{32})', '([^']+)', (\d+)\)")
-
 # Every message a player can see: (English, French).  Sentences, no jargon, what to do next.
 T = {
     'step_check': ('Checking your Mac and your copy of the game', 'Vérification de votre Mac et de votre copie du jeu'),
     'step_unpack': ('Preparing the game files', 'Préparation des fichiers du jeu'),
     'step_translate': ('Translating the game code (the first time takes a while)', 'Traduction du code du jeu (la première fois est longue)'),
     'step_compile': ('Compiling the app', "Compilation de l'app"),
-    'step_pack': ('Making the Rayman 3 app', "Création de l'app Rayman 3"),
+    'step_pack': ('Making the {name} app', "Création de l'app {name}"),
     'step_try': ('Testing the app', "Test de l'app"),
     'step_deliver': ('Putting the app in place', "Installation de l'app"),
     'tools': ("Apple's developer tools (Command Line Tools) are missing. Install them with Terminal (run: xcode-select --install), wait until they are finished, then try again.",
@@ -68,18 +71,18 @@ T = {
               "Il n'y a pas assez de place libre sur {where} : il faut {need} Go. Libérez de la place, puis réessayez."),
     'source_missing': ('This file or folder does not exist any more: {path}. Choose your installer again.',
                        "Ce fichier ou ce dossier n'existe plus : {path}. Choisissez de nouveau votre programme d'installation."),
-    'source_kind': ('This is not the GOG installer of Rayman 3, nor a folder of the installed game. Choose the file whose name begins with setup_rayman_3, or the installed game folder.',
-                    "Ce n'est ni le programme d'installation GOG de Rayman 3, ni le dossier du jeu installé. Choisissez le fichier dont le nom commence par setup_rayman_3, ou le dossier du jeu installé."),
-    'source_damaged': ('The installer is damaged or incomplete: its data does not check out. Download Rayman 3 again from GOG, then choose the new installer.',
-                       "Le programme d'installation est endommagé ou incomplet : ses données ne sont pas valables. Téléchargez de nouveau Rayman 3 depuis GOG, puis choisissez le nouveau programme d'installation."),
-    'source_version': ('This is another version of Rayman 3. This builder only works with the GOG version 1.0.0 (build 22189).',
-                       "C'est une autre version de Rayman 3. Ce programme ne fonctionne qu'avec la version GOG 1.0.0 (build 22189)."),
+    'source_kind': ('This is not the GOG installer of {name}, nor a folder of the installed game. Choose the file whose name begins with {prefix}, or the installed game folder.',
+                    "Ce n'est ni le programme d'installation GOG {of_fr}, ni le dossier du jeu installé. Choisissez le fichier dont le nom commence par {prefix}, ou le dossier du jeu installé."),
+    'source_damaged': ('The installer is damaged or incomplete: its data does not check out. Download {name} again from GOG, then choose the new installer.',
+                       "Le programme d'installation est endommagé ou incomplet : ses données ne sont pas valables. Téléchargez de nouveau {name} depuis GOG, puis choisissez le nouveau programme d'installation."),
+    'source_version': ('This is another version of {name}. This builder only works with the GOG version {version}.',
+                       "C'est une autre version {of_fr}. Ce programme ne fonctionne qu'avec la version GOG {version}."),
     'source_incomplete': ('Some game files are missing or changed in this folder. Choose the installer, or a complete installed game folder.',
                           "Des fichiers du jeu manquent ou ont été modifiés dans ce dossier. Choisissez le programme d'installation, ou un dossier complet du jeu installé."),
-    'dest_unwritable': ('Rayman 3 cannot be put in {path}, because nothing can be written there. Check the free space and the permissions of this folder, then try again.',
-                        "Rayman 3 ne peut pas être installé dans {path}, car on ne peut rien y écrire. Vérifiez la place libre et les autorisations de ce dossier, puis réessayez."),
-    'dest_other': ('There is already another app called Rayman 3 in {path}, which is not this one. Move it away yourself, then try again.',
-                   "Une autre app nommée Rayman 3 existe déjà dans {path}, et ce n'est pas celle-ci. Déplacez-la vous-même, puis réessayez."),
+    'dest_unwritable': ('{name} cannot be put in {path}, because nothing can be written there. Check the free space and the permissions of this folder, then try again.',
+                        "{name} ne peut pas être installé dans {path}, car on ne peut rien y écrire. Vérifiez la place libre et les autorisations de ce dossier, puis réessayez."),
+    'dest_other': ('There is already another app called {name} in {path}, which is not this one. Move it away yourself, then try again.',
+                   "Une autre app nommée {name} existe déjà dans {path}, et ce n'est pas celle-ci. Déplacez-la vous-même, puis réessayez."),
     'translation': ("The game code could not be made the same way as in the approved version, so this app would not be the same game. This Mac's tools are not the ones we tested with. Send the log file to the developer.",
                     "Le code du jeu ne peut pas être fait comme dans la version validée, donc cette app ne serait pas le même jeu. Les outils de ce Mac ne sont pas ceux que nous avons testés. Envoyez le fichier journal au développeur."),
     'compile': ('The app could not be compiled. Try again; if it happens again, send the log file to the developer.',
@@ -92,14 +95,14 @@ T = {
                  "Un problème inattendu est survenu. Rien n'a été installé, et vos fichiers du jeu n'ont pas changé. Envoyez le fichier journal au développeur."),
     'not_ours': ('This folder does not look like the builder work folder, so nothing was deleted: {path}',
                  "Ce dossier ne ressemble pas au dossier de travail du programme, rien n'a été supprimé : {path}"),
-    'running': ('Rayman 3 is open. Quit it (Rayman 3 menu, Quit Rayman 3), then press Return to continue.',
-                'Rayman 3 est ouvert. Quittez-le (menu Rayman 3, Quitter Rayman 3), puis appuyez sur Retour pour continuer.'),
-    'running_window': ('Rayman 3 is open. Quit it, then try again.', 'Rayman 3 est ouvert. Quittez-le, puis réessayez.'),
+    'running': ('{name} is open. Quit it ({name} menu, Quit {name}), then press Return to continue.',
+                '{name} est ouvert. Quittez-le (menu {name}, Quitter {name}), puis appuyez sur Retour pour continuer.'),
+    'running_window': ('{name} is open. Quit it, then try again.', '{name} est ouvert. Quittez-le, puis réessayez.'),
     'old_kept': ('Your previous app could not go to the Trash. It is still there, as {path}.',
                  "Votre ancienne app n'a pas pu être mise à la corbeille. Elle est toujours là : {path}."),
     'cancelled': ('Cancelled. Nothing was changed in your game files or in your current app.',
                   "Annulé. Rien n'a été modifié dans vos fichiers du jeu ni dans votre app actuelle."),
-    'done': ('Rayman 3 is ready.', 'Rayman 3 est prêt.'),
+    'done': ('{name} is ready.', '{name} est prêt.'),
     'details': ('Details are in {path}.', 'Les détails sont dans {path}.'),
     'work_size': ('The work folder takes {size}. To empty it, run: {cmd}', 'Le dossier de travail prend {size}. Pour le vider, lancez : {cmd}'),
     'emptied': ('Done: {size} freed.', 'Terminé : {size} libérés.'),
@@ -125,14 +128,6 @@ class Cancelled(BaseException):   # not an Exception: no 'except Exception' may 
     pass
 
 
-class Bad(Exception):           # the installer or a piece of it does not check out
-    pass
-
-
-class Skip(Bad):                # a piece we cannot decode: the installer's own files, never the game's
-    pass
-
-
 class Hold(object):
     """A few lines that a signal must not cut in two; it is answered right after them."""
     def __enter__(s):
@@ -150,7 +145,7 @@ def tr(key, **kw):
     text = en
     if LANG == 'fr':
         text = re.sub(r" ([:;!?])", "\u00a0\\1", fr.replace("'", "\u2019"))   # French typography
-    return text.format(**kw) if kw else text
+    return text.format(name=NAME, of_fr=G['OfNameFrench'], version=G['Version'], prefix=G['InstallerPrefix'], **kw)
 
 
 def home_free(s):
@@ -246,18 +241,18 @@ def kill_group(p):
         pass
 
 
-def spawn(cmd, env=None, cwd=None, timeout=None, on_tick=None, markers=()):
+def spawn(cmd, env=None, cwd=None, timeout=None, on_tick=None, seen=None):
     """Run a child in its own process group. Its output goes to the log only.
-    Returns (exit code, or None when it was stopped for the time limit, the markers it printed)."""
-    p, seen = None, set()
+    Returns (exit code, or None when it was stopped for the time limit, the @words it printed)."""
+    p, seen = None, {} if seen is None else seen
 
     def pump():
         for raw in p.stdout:
             text = raw.decode('utf-8', 'replace').rstrip('\n')
             log(text)
-            for m in markers:
-                if m in text:
-                    seen.add(m)
+            if text.startswith('@'):           # our scripts say how far they are: @word or @word value
+                word, _, value = text[1:].partition(' ')
+                seen[word] = value
     t = threading.Thread(target=pump)
     t.daemon = True
     started = time.time()
@@ -339,110 +334,20 @@ def load_files():
 
 
 FILES = []
+PROGRAM_FILE = G['Translated'][0]                 # the game's own program; the others are libraries that are translated too
 
 
 def verify_game(folder):
-    """True when every listed file is there with the right size and md5 (language.ini: only present)."""
+    """True when every listed file is there with the right size and md5 (the ones a player may have changed: only present)."""
     for md5, size, path in FILES:
         p = os.path.join(folder, path)
         if not os.path.isfile(p):
             return False
-        if path == 'language.ini':
+        if path in G['MayDiffer']:
             continue
         if os.path.getsize(p) != size or md5file(p) != md5:
             return False
     return True
-
-
-# ---- the installer: the sketch's logic, strict ----
-
-def read_block(f):
-    head = f.read(9)
-    if len(head) < 9:
-        raise Bad()
-    crc, left, packed = struct.unpack('<IIB', head)
-    o = b''
-    while left > 0:
-        c = f.read(4)
-        n = min(4096, left - 4)
-        if len(c) < 4 or n <= 0:
-            raise Bad()
-        d = f.read(n)
-        if len(d) != n or zlib.crc32(d) != struct.unpack('<I', c)[0]:
-            raise Bad()
-        left -= 4 + n
-        o += d
-    if not packed:                       # (the header's own CRC is not checked: its layout is not known; every
-        return o                         # stored byte is covered by the chunk CRCs above, and every piece by its SHA-1)
-    try:
-        p = o[0]
-        dict_size, = struct.unpack_from('<I', o, 1)
-        lz = {'id': lzma.FILTER_LZMA1, 'lc': p % 9, 'lp': p // 9 % 5, 'pb': p // 45, 'dict_size': dict_size}
-        return lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=[lz]).decompress(o[5:])
-    except (lzma.LZMAError, struct.error, IndexError, ValueError):
-        raise Bad()
-
-
-def piece(f, data, e):
-    f.seek(data + e[2])
-    if f.read(4) != b'zlb\x1a':
-        raise Bad()
-    x = f.read(e[5])
-    if len(x) != e[5]:
-        raise Bad()
-    if e[4] != e[5]:
-        try:
-            x = zlib.decompress(x)   # Inno's own compression, on top of GOG's
-        except zlib.error:
-            raise Skip()
-    x = x[e[3]:e[3] + e[4]]
-    if len(x) != e[4] or hashlib.sha1(x).digest() != e[6]:
-        raise Bad()
-    return x
-
-
-def parse_installer(f, size):
-    head = f.read(1 << 20)
-    i = head.find(INNO_MAGIC)
-    if i < 0 or i + 32 > len(head):
-        raise Fail('source-kind', 'source_kind')
-    script, data = struct.unpack_from('<II', head, i + 32)
-    if script >= size or data >= size:
-        raise Bad()
-    f.seek(script)
-    name = f.read(64)
-    if len(name) < 64:
-        raise Bad()
-    if name.rstrip(b'\0') != INNO_NAME:
-        raise Fail('source-kind', 'source_kind')
-    records, table = read_block(f), read_block(f)
-    if len(table) % 74:
-        raise Bad()
-    entries = [struct.unpack_from('<IIIQQQ20sqIIH', table, k) for k in range(0, len(table), 74)]
-    for e in entries:                                   # the file must be as long as the table says
-        if data + e[2] + 4 + e[5] > size:
-            raise Bad()
-    found = []
-    for odd in (0, 1):
-        text = records[odd:].decode('utf-16le', 'ignore')
-        found += [(2 * m.start() + odd, m.groups()) for m in RX_INNO.finditer(text)]
-    files, last = [], None
-    for _, (part, md5, path, n) in sorted(found):
-        if part:
-            last = part
-            if files and len(files[-1][3]) < files[-1][2]:
-                files[-1][3].append(part)
-        else:
-            files.append((path, md5, int(n), [last]))
-    by_path = {}
-    for path, md5, n, parts in files:
-        p = path.replace('\\', '/')
-        if p.startswith('/') or re.match(r'^[A-Za-z]:', p) or '..' in p.split('/'):
-            raise Fail('source-damaged', 'source_damaged')
-        if len(parts) != n or None in parts:
-            raise Bad()
-        by_path[p] = (md5, parts)
-    return {'data': data, 'entries': entries, 'by_path': by_path}
 
 
 def folder_index(src):
@@ -466,53 +371,47 @@ def check_source(src):
     if not os.path.exists(src):
         raise Fail('source-missing', 'source_missing', path=show(src))
     if os.path.isdir(src):
-        if 'rayman3.exe' not in [n.lower() for n in os.listdir(src)]:   # before a walk through, say, a whole home folder
+        if PROGRAM_FILE.lower() not in [n.lower() for n in os.listdir(src)]:   # before a walk through, say, a whole home folder
             raise Fail('source-kind', 'source_kind')
         idx = folder_index(src)
-        for name, sha in (('rayman3.exe', EXE_SHA), ('binkw32.dll', DLL_SHA)):
-            if name not in idx:
-                raise Fail('source-incomplete', 'source_incomplete')
-        for name, sha in (('rayman3.exe', EXE_SHA), ('binkw32.dll', DLL_SHA)):
-            if sha256file(idx[name]) != sha:
-                raise Fail('source-version', 'source_version')
+        for md5, size, path in FILES:
+            if path in G['Translated']:
+                if path.lower() not in idx:
+                    raise Fail('source-incomplete', 'source_incomplete')
+                if md5file(idx[path.lower()]) != md5:
+                    raise Fail('source-version', 'source_version')
         for _, _, p in FILES:
             if p.lower() not in idx:
                 raise Fail('source-incomplete', 'source_incomplete')
         return 'folder', None
     try:
         with open(src, 'rb') as f:
-            info = parse_installer(f, os.path.getsize(src))
+            names = inno.open_installer(f, os.path.getsize(src)).names()
+    except inno.Other:
+        raise Fail('source-kind', 'source_kind')
     except Bad:
         raise Fail('source-damaged', 'source_damaged')
-    for md5, _, path in FILES:
-        got = info['by_path'].get(path)
-        if got is None or got[0] != md5:
+    if PROGRAM_FILE not in names:                                    # the shop's installer of another game
+        raise Fail('source-kind', 'source_kind')
+    for _, size, path in FILES:
+        if path not in names or (names[path] not in (None, size) and path not in G['MayDiffer']):
             raise Fail('source-version', 'source_version')
-    return 'installer', info
+    return 'installer', names
 
 
-def unpack_installer(src, info, tmp):
+def unpack_installer(src, tmp):
     with open(src, 'rb') as f:
-        where = {}
-        for e in info['entries']:
-            try:
-                where[hashlib.md5(zlib.decompress(piece(f, info['data'], e))).hexdigest()] = e
-            except (Skip, zlib.error):
-                pass                               # not GOG-zlib pieces: the installer's own files, not needed here
+        i = inno.open_installer(f, os.path.getsize(src))
         for k, (md5, size, path) in enumerate(FILES):
             target = os.path.join(tmp, path)
             os.makedirs(os.path.dirname(target), exist_ok=True)
-            h, total = hashlib.md5(), 0
+            h = hashlib.md5()
             with open(target, 'wb') as o:
-                for q in info['by_path'][path][1]:
-                    if q not in where:
-                        raise Bad()
-                    x = zlib.decompress(piece(f, info['data'], where[q]))
+                for x in i.read(path):                               # checked against the installer's own sums: damage stops here
                     h.update(x)
                     o.write(x)
-                    total += len(x)
-            if h.hexdigest() != md5 or total != size:
-                raise Bad()
+            if h.hexdigest() != md5 and path not in G['MayDiffer']:  # whole, but not the file we know
+                raise Fail('source-version', 'source_version')
             progress(PROG['unpack'] + 10 * (k + 1) / float(len(FILES)))
 
 
@@ -525,7 +424,7 @@ def copy_folder(src, tmp):
         target = os.path.join(tmp, path)
         os.makedirs(os.path.dirname(target), exist_ok=True)
         shutil.copyfile(real, target)
-        if path != 'language.ini' and (os.path.getsize(target) != size or md5file(target) != md5):
+        if path not in G['MayDiffer'] and (os.path.getsize(target) != size or md5file(target) != md5):
             raise Fail('source-incomplete', 'source_incomplete')
         progress(PROG['unpack'] + 10 * (k + 1) / float(len(FILES)))
 
@@ -538,8 +437,8 @@ TRASH_JS = """function run(a) { ObjC.import('Foundation');
 def destination(args):
     if args.output:
         d = args.output
-    elif ENV.get('R3_BUILDER_DEST'):
-        d = ENV['R3_BUILDER_DEST']
+    elif ENV.get('PK_BUILDER_DEST'):
+        d = ENV['PK_BUILDER_DEST']
     elif os.access('/Applications', os.W_OK):
         d = '/Applications'
     else:
@@ -591,15 +490,15 @@ def to_trash(path):
     """Move an old app to the Trash. When macOS refuses, it stays in its folder under a clear name: never an error."""
     folder, stamp, n = os.path.dirname(path), time.strftime('%Y-%m-%d %H.%M.%S'), 1
     while True:
-        old = os.path.join(folder, 'Rayman 3 (old %s%s).app' % (stamp, '' if n == 1 else ' %d' % n))
+        old = os.path.join(folder, '%s (old %s%s).app' % (NAME, stamp, '' if n == 1 else ' %d' % n))
         if not os.path.lexists(old):
             break
         n += 1
     try:
         os.rename(path, old)
-        if ENV.get('R3_BUILDER_TRASH'):
-            os.makedirs(ENV['R3_BUILDER_TRASH'], exist_ok=True)
-            shutil.move(old, os.path.join(ENV['R3_BUILDER_TRASH'], os.path.basename(old)))
+        if ENV.get('PK_BUILDER_TRASH'):
+            os.makedirs(ENV['PK_BUILDER_TRASH'], exist_ok=True)
+            shutil.move(old, os.path.join(ENV['PK_BUILDER_TRASH'], os.path.basename(old)))
         else:                        # through macOS: a program may not write into ~/.Trash itself
             sh(['/usr/bin/osascript', '-l', 'JavaScript', '-e', TRASH_JS, old])
     except OSError as e:
@@ -646,7 +545,7 @@ def check(args):
     work = C['work']
     dest = destination(args)
     C['dest'] = dest
-    need = 2 if os.path.isdir(C['game']) else 5          # an update has nearly everything already
+    need = 2 if os.path.isdir(C['game']) else G['SpaceGB']          # an update has nearly everything already
     if TEST == 'disk' or free_bytes(work) < need * GB:
         raise Fail('space', 'space', need=need, where=show(work))
     if TEST == 'disk' or (os.stat(work).st_dev != os.stat(existing(dest)).st_dev and free_bytes(dest) < 2 * GB):
@@ -682,10 +581,10 @@ def unpack():
     os.makedirs(tmp)
     try:
         if C['kind'] == 'installer':
-            unpack_installer(C['source'], C['info'], tmp)
+            unpack_installer(C['source'], tmp)
         else:
             copy_folder(C['source'], tmp)
-    except (Bad, zlib.error):
+    except Bad:
         raise Fail('source-damaged', 'source_damaged')
     if not verify_game(tmp):
         raise Fail('source-damaged' if C['kind'] == 'installer' else 'source-incomplete',
@@ -696,35 +595,17 @@ def unpack():
     log('the game files are right: %d of %d' % (len(FILES), len(FILES)))
 
 
-def compile_total():
-    build = C['build']
-    n = 0
-    for sub in ('gen', 'gen-bink'):
-        n += len(glob.glob(os.path.join(build, sub, 'part_*.c'))) + os.path.exists(os.path.join(build, sub, 'table.c'))
-    rt = [f for f in os.listdir(os.path.join(ROOT, 'runtime')) if f.endswith(('.c', '.m')) and not f.startswith('test_')]
-    return len(C['chips']) * (n + len(rt))
-
-
-def compile_done():
-    build = C['build']
-    n = 0
-    for a in C['chips']:
-        for d in ('game-' + a, 'rel-' + a, 'rel-bink-' + a):
-            n += len(glob.glob(os.path.join(build, d, '*.o')))
-    return n
-
-
 def forget_old_objects():
     """tools/build.sh compares dates. A newer version of our code, unpacked from a download into another folder, can be
     older by date than the compiled files of the previous one, so compare the contents here."""
-    build, link = C['build'], os.path.join(C['work'], 'runtime')
-    if os.path.islink(link):
-        os.unlink(link)                          # it may point to the previous folder
-    rt, tools = os.path.join(ROOT, 'runtime'), os.path.join(ROOT, 'tools')
-    base = [os.path.join(rt, n) for n in ('cpu.h', 'win.h', 'gfx.h')] + [os.path.join(tools, n) for n in ('build.sh', 'decode.py', 'x86dis.py', 'recomp.py')]
-    ours = [os.path.join(rt, n) for n in sorted(os.listdir(rt)) if os.path.isfile(os.path.join(rt, n))]
-    keys = [hashlib.sha256((C['clang'] + ' '.join(sha256file(p) for p in base)).encode()).hexdigest(),
-            hashlib.sha256(' '.join(sha256file(p) for p in ours).encode()).hexdigest()]
+    build = C['build']
+    def content(folder):
+        found = sorted(os.path.join(d, n) for d, _, names in os.walk(folder) for n in names if not n.startswith('.'))
+        return ' '.join(os.path.relpath(p, folder) + ' ' + sha256file(p) for p in found)
+    rt, tools = os.path.join(ROOT, 'kit', 'runtime'), os.path.join(ROOT, 'kit', 'tools')
+    base = [C['clang'], sha256file(os.path.join(rt, 'cpu.h')), sha256file(os.path.join(ROOT, 'tools', 'build.sh')), sha256file(os.path.join(ROOT, 'game', 'hooks.json')), content(tools)]
+    keys = [hashlib.sha256(' '.join(base).encode()).hexdigest(),
+            hashlib.sha256((content(rt) + content(os.path.join(ROOT, 'game'))).encode()).hexdigest()]
     mark = os.path.join(build, 'made-from')
     try:
         with open(mark) as f:
@@ -738,56 +619,40 @@ def forget_old_objects():
     elif had[1] != keys[1]:
         log('another version of our own code: it is compiled again')
         for a in ('arm64', 'x86_64'):
-            if os.path.isdir(os.path.join(build, 'rel-' + a)):
-                remove_path(os.path.join(build, 'rel-' + a))
+            if os.path.isdir(os.path.join(build, a, 'rt')):
+                remove_path(os.path.join(build, a, 'rt'))
     os.makedirs(build, exist_ok=True)
     with open(mark, 'w') as f:
         f.write(' '.join(keys) + '\n')
 
 
 def make_app():
-    """Translate, compile and pack, all in tools/app.sh (which calls tools/build.sh)."""
-    build, work = C['build'], C['work']
+    """Translate, compile and pack, all in the game's tools/app.sh (which calls its tools/build.sh)."""
+    build = C['build']
     forget_old_objects()
-    trans = os.path.join(build, 'translation.sha256')
-    rayman = os.path.join(build, 'rayman3')
-    if os.path.exists(trans):
-        os.remove(trans)
-    env = dict(ENV, PATH='/usr/bin:/bin:/usr/sbin:/sbin', R3_GAME=C['game'], R3_WINDOWS=C['no-windows'], R3_BUILD=build,
-               R3_CHIPS=' '.join(C['chips']), R3_APP=C['app_bundle'])
-    start = time.time()
-    st = {'stage': None, 'total': 1}
-
-    def advance(stage):
-        st['stage'] = stage
-        begin(stage)
-    advance('translate')
-    progress(PROG['translate'])
+    env = dict(ENV, PATH='/usr/bin:/bin:/usr/sbin:/sbin', PK_GAME=C['game'], PK_BUILD=build, PK_CHIPS=' '.join(C['chips']),
+               PK_APP=C['app_bundle'], PK_EXPECT=os.path.join(BUILDER, 'expected.txt'))
+    env.pop('PK_KIT', None)
+    start, stages, said = time.time(), ['translate', 'compile', 'pack'], {}
+    begin('translate')
 
     def tick():
-        if st['stage'] == 'translate' and os.path.exists(trans):
-            advance('compile')
-            st['total'] = max(1, compile_total())
-            progress(PROG['compile'])
-        if st['stage'] == 'compile':
-            if os.path.exists(rayman) and os.path.getmtime(rayman) >= start:
-                advance('pack')
-                progress(PROG['pack'])
-            else:
-                progress(PROG['compile'] + 59 * min(compile_done(), st['total']) / float(st['total']))
-    rc, seen = spawn(['/bin/zsh', os.path.join(ROOT, 'tools', 'app.sh')], env=env, cwd=ROOT,
-                     on_tick=tick, markers=('STOP: the translated',))
+        for word, stage in (('translated', 'compile'), ('compiled', 'pack')):
+            if word in said and stages.index(C['step']) < stages.index(stage):
+                begin(stage)
+        if C['step'] == 'compile':
+            total = max(1, int(said['translated'] or 1))
+            made = sum(len(glob.glob(os.path.join(build, a, '*', '*.o'))) for a in C['chips'])
+            progress(PROG['compile'] + 59 * min(made, total) / float(total))
+    rc, _ = spawn(['/bin/zsh', os.path.join(ROOT, 'tools', 'app.sh')], env=env, cwd=ROOT, on_tick=tick, seen=said)
     if rc != 0:
-        if seen:
+        if 'wrong-translation' in said:
             raise Fail('translation', 'translation')
-        if st['stage'] in ('translate', 'compile'):
+        if C['step'] in ('translate', 'compile'):
             raise Fail('compile', 'compile')
         raise Fail('internal', 'internal')
-    if st['stage'] == 'translate':
-        advance('compile')                       # a quick run: the steps were all done before the first look
-    if st['stage'] == 'compile':
-        advance('pack')
-    if not os.path.isfile(os.path.join(C['app_bundle'], 'Contents', 'MacOS', 'rayman3')):
+    tick()                                       # a quick run: the steps may all be over before the first look
+    if not os.path.isfile(os.path.join(C['app_bundle'], 'Contents', 'MacOS', PROGRAM)):
         raise Fail('internal', 'internal')
     log('app made in %.1f s' % (time.time() - start))
 
@@ -798,17 +663,17 @@ def trial():
     if sh(['/usr/bin/codesign', '--verify', '--deep', app])[0] != 0:
         raise Fail('trial', 'trial')
     tdir = os.path.join(C['work'], 'try')
-    for videos in (False, True):        # without the videos it gets to the first level; with them it uses the video library
+    for k, run in enumerate(G['Trials']):          # each a set of variables; hidden, silent, with a throwaway HOME
         if os.path.lexists(tdir):
             remove_path(tdir)
         os.makedirs(tdir)
-        env = dict(ENV, HOME=tdir, CFFIXED_USER_HOME=tdir, R3_HIDDEN='1', R3_NOVIDEO='0' if videos else '1', R3_CLOCK='17', R3_PICTURES='300')
+        env = dict(ENV, HOME=tdir, CFFIXED_USER_HOME=tdir, PK_HIDDEN='1', **run)
         try:
-            rc, _ = spawn([os.path.join(app, 'Contents', 'MacOS', 'rayman3')], env=env, cwd=tdir, timeout=300)
+            rc, _ = spawn([os.path.join(app, 'Contents', 'MacOS', PROGRAM)], env=env, cwd=tdir, timeout=300)
         finally:
             remove_path(tdir)
         if rc != 0:
-            log('the test run %s videos ended with %s' % ('with' if videos else 'without', rc))
+            log('test run %d ended with %s' % (k + 1, rc))
             raise Fail('trial', 'trial')
     if sh(['/usr/bin/codesign', '--verify', '--deep', app])[0] != 0:
         raise Fail('trial', 'trial')
@@ -867,7 +732,6 @@ def run(args):
     C['game.new'] = os.path.join(C['work'], 'game.new')
     C['build'] = os.path.join(C['work'], 'build')
     C['app_bundle'] = os.path.join(C['work'], 'app', APP_NAME)
-    C['no-windows'] = os.path.join(C['work'], 'no-windows')
     C['chips'] = [platform.machine()] if not args.both_chips else ['arm64', 'x86_64']
     if not args.both_chips and C['chips'][0] not in ('arm64', 'x86_64'):
         C['chips'] = ['x86_64']
@@ -948,7 +812,7 @@ def on_signal(signum, frame):
 
 
 def pick_lang():
-    v = ENV.get('R3_BUILDER_LANG')
+    v = ENV.get('PK_BUILDER_LANG')
     if v in ('en', 'fr'):
         return v
     rc, txt = sh(['/usr/bin/defaults', 'read', '-g', 'AppleLanguages'])
@@ -960,7 +824,7 @@ def main():
     global MACHINE, LANG, LOGF, LOGPATH
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(encoding='utf-8')
-    p = argparse.ArgumentParser(description='Make Rayman 3.app from your GOG installer or your installed game.')
+    p = argparse.ArgumentParser(description='Make ' + APP_NAME + ' from your GOG installer or your installed game.')
     p.add_argument('--machine', action='store_true')
     p.add_argument('--both-chips', action='store_true')
     p.add_argument('--output')
@@ -972,9 +836,9 @@ def main():
     MACHINE = args.machine
     LANG = pick_lang()
     FILES[:] = load_files()
-    work = ENV.get('R3_BUILDER_WORK') or os.path.join(HOME, 'Library', 'Caches', 'r3-builder')
+    work = ENV.get('PK_BUILDER_WORK') or os.path.join(HOME, 'Library', 'Caches', ID + '-builder')
     C['work'] = os.path.abspath(os.path.expanduser(work))
-    LOGPATH = ENV.get('R3_BUILDER_LOG') or os.path.join(HOME, 'Library', 'Logs', 'r3-builder.log')
+    LOGPATH = ENV.get('PK_BUILDER_LOG') or os.path.join(HOME, 'Library', 'Logs', ID + '-builder.log')
     LOGPATH = os.path.abspath(os.path.expanduser(LOGPATH))
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
