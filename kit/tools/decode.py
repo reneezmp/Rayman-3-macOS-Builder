@@ -20,10 +20,16 @@ class Image:
         n, = struct.unpack_from('<H', s.d, pe + 6); oh, = struct.unpack_from('<H', s.d, pe + 20)
         s.base, = struct.unpack_from('<I', s.d, pe + 24 + 28)
         s.dll = bool(struct.unpack_from('<H', s.d, pe + 22)[0] & 0x2000)
-        s.sec = []
+        s.sec = []; code = []
         for i in range(n):
             name, vs, va, rs, rp = struct.unpack_from('<8sIIII', s.d, pe + 24 + oh + 40 * i)
-            s.sec.append((name.rstrip(b'\0'), vs, va, rs, rp))
+            flags, = struct.unpack_from('<I', s.d, pe + 24 + oh + 40 * i + 36); s.sec.append((name.rstrip(b'\0'), vs, va, rs, rp))
+            if name[:6] == b'.text\0' or s.dll and flags & 0x20: code.append((vs, va, rs, rp))
+        # Some libraries spread their code over several sections. Here it is one piece from the first to the last, with int3 between them.
+        s.lo = s.base + min(c[1] for c in code); s.hi = s.base + max(va + vs for vs, va, _, _ in code)
+        end = max(va + rs for _, va, rs, _ in code) + s.base; s.code = bytearray(b'\xcc' * (end - s.lo))
+        for vs, va, rs, rp in code: s.code[s.base + va - s.lo:s.base + va - s.lo + rs] = s.d[rp:rp + rs]
+        s.code = bytes(s.code)
         s.entry = s.base + struct.unpack_from('<I', s.d, pe + 40)[0]
     def file_data(s, rva):
         for name, vs, va, rs, rp in s.sec:
@@ -33,14 +39,16 @@ class Image:
         for name, vs, va, rs, rp in s.sec:
             if s.base + va <= a <= s.base + va + rs - 4:
                 return struct.unpack_from('<I', s.d, rp + a - s.base - va)[0]
-    def text_range(s):
-        for name, vs, va, rs, rp in s.sec:
-            if name == b'.text': return s.base + va, s.base + va + vs
-        return 0, 0
-    def disassemble(s, lo, hi):
-        for name, vs, va, rs, rp in s.sec:
-            if name == b'.text': return x86dis.disassemble(s.d[rp:rp + rs], s.base + va, lo, min(hi, s.base + va + rs))
-        return []
+    def text_range(s): return s.lo, s.hi
+    def disassemble(s, lo, hi): return x86dis.disassemble(s.code, s.lo, lo, min(hi, s.lo + len(s.code)))
+    def gaps(s, reach, ins, nxt):
+        """{address: where the next instruction should begin}, if the disassembler left something out there."""
+        out = {}; c = x86dis.Code(s.code, s.lo)
+        for a in reach:
+            if a in nxt and ins[a][0] not in ('jmp', 'jmpl', 'retl', 'int3', 'hlt'):
+                b = a + c.one(a)[0]
+                if nxt[a] != b: out[a] = b
+        return out
     def table_range(s):
         lo = hi = 0
         for name, vs, va, rs, rp in s.sec:
@@ -155,13 +163,14 @@ def main(exe, out):
     for t in jt:                      # an immediate switch label is not a function;
         if funcs.get(t) == 'imm': del funcs[t]  # a table entry may be a handler tail-called from the switch
     for t in bad: funcs.pop(t, None)
+    gaps = img.gaps(reach, ins, nxt)
     ilo, ihi = img.import_range()
-    D = dict(ins=ins, nxt=nxt, reach=reach, funcs=funcs, tables=tables, bad=bad,
+    D = dict(ins=ins, nxt=nxt, reach=reach, funcs=funcs, tables=tables, bad=bad, gaps=gaps,
              base=img.base, text_lo=text_lo, text_hi=text_hi, import_lo=ilo, import_hi=ihi, dll=img.dll, mmx=img.dll)
     with open(out + '.part', 'wb') as f: pickle.dump(D, f)
     os.replace(out + '.part', out)                 # whole, or not there: a stopped run must not leave half a map
     print('instructions', len(reach), 'functions', dict(collections.Counter(funcs.values())), 'jump tables', len(tables),
-          'resynced', st['resync'], 'undecodable', len(bad))
+          'resynced', st['resync'], 'undecodable', len(bad), 'unknown instructions inside code', len(gaps))
     if '-v' in sys.argv:
         for t, w in sorted(bad.items())[:60]: print('  %x %s' % (t, w))
 

@@ -2,7 +2,7 @@
 
 Apple's objdump writes numbers and names differently from one version to the next, and the translation must be the
 same on every Mac, so the translator reads the code itself.  It knows the
-instructions of a compiler of 2003, x87, MMX, 3DNow! and the first SSE; anything else is left out.
+instructions of a compiler of 2006, x87, MMX, 3DNow!, SSE and SSE2; anything else is left out.
 """
 R32 = ['%eax', '%ecx', '%edx', '%ebx', '%esp', '%ebp', '%esi', '%edi']
 R16 = ['%ax', '%cx', '%dx', '%bx', '%sp', '%bp', '%si', '%di']
@@ -288,6 +288,36 @@ class Code(object):
             if g in (5, 6): return ('fucompi', 'fcompi')[g - 5], st + ', %st'
         raise Unknown()
 
+    def sse2(s, c):
+        """The conversions and moves whose operands do not follow the usual pattern."""
+        if s.o16 and s.rep: return None
+        p = {0xf3: 'f3', 0xf2: 'f2'}.get(s.rep, '66' if s.o16 else ''); mem = s.rm < 0
+        def to(m, frm, reg): return m, '%s, %s' % (s.ea(frm), reg[s.reg])
+        def store(m, reg, dst): return m, '%s, %s' % (reg[s.reg], s.ea(dst))
+        if c == 0x2a:
+            return to('cvtpi2ps', MM, XMM) if not p else to('cvtpi2pd', MM, XMM) if p == '66' else to('cvtsi2s%sl' % ('s' if p == 'f3' else 'd'), R32, XMM)
+        if c in (0x2c, 0x2d):
+            t = 'cvtt' if c == 0x2c else 'cvt'
+            return to(t + ('ps2pi' if not p else 'pd2pi'), XMM, MM) if p in ('', '66') else to(t + ('ss2si' if p == 'f3' else 'sd2si'), XMM, R32)
+        m = {(0x5a, ''): 'cvtps2pd', (0x5a, '66'): 'cvtpd2ps', (0x5a, 'f3'): 'cvtss2sd', (0x5a, 'f2'): 'cvtsd2ss', (0x5b, ''): 'cvtdq2ps', (0x5b, '66'): 'cvtps2dq',
+             (0x5b, 'f3'): 'cvttps2dq', (0xe6, '66'): 'cvttpd2dq', (0xe6, 'f3'): 'cvtdq2pd', (0xe6, 'f2'): 'cvtpd2dq', (0x6c, '66'): 'punpcklqdq',
+             (0x6d, '66'): 'punpckhqdq', (0x6f, 'f3'): 'movdqu', (0x7e, 'f3'): 'movq'}.get((c, p))
+        if m: return to(m, XMM, XMM)
+        if (c, p) == (0x7f, 'f3'): return store('movdqu', XMM, XMM)
+        if (c, p) == (0xd6, '66'): return store('movq', XMM, XMM)
+        if (c, p) == (0xd6, 'f3') and not mem: return to('movq2dq', MM, XMM)
+        if (c, p) == (0xd6, 'f2') and not mem: return to('movdq2q', XMM, MM)
+        if c == 0xe7 and mem and p in ('', '66'): return store('movntdq', XMM, XMM) if p else store('movntq', MM, MM)
+        if c == 0xf7 and not mem and p in ('', '66'): return to('maskmovdqu', XMM, XMM) if p else to('maskmovq', MM, MM)
+        if c == 0xc3 and mem and not p: return store('movntil', R32, R32)
+        if c == 0x50 and not mem and p in ('', '66'): return to('movmskpd' if p else 'movmskps', XMM, R32)
+        if c == 0x70:
+            r = XMM if p else MM; v = s.ea(r)
+            return {'': 'pshufw', '66': 'pshufd', 'f3': 'pshufhw', 'f2': 'pshuflw'}[p], '$%s, %s, %s' % (num(s.u(1)), v, r[s.reg])
+        if c == 0xc4 and p in ('', '66'): v = s.ea(R32); return 'pinsrw', '$%s, %s, %s' % (num(s.u(1)), v, (XMM if p else MM)[s.reg])
+        if c == 0xc5 and p in ('', '66') and not mem: r = XMM if p else MM; return 'pextrw', '$%s, %s, %s' % (num(s.u(1)), r[s.rm], R32[s.reg])
+        return None
+
     def two(s):
         c = s.u(1)
         w, n, regs = ('w', 2, R16) if s.o16 else ('l', 4, R32)
@@ -320,11 +350,23 @@ class Code(object):
         if c in (0xb6, 0xbe): return ('movzb' if c == 0xb6 else 'movsb') + w, '%s, %s' % (s.ea(R8), regs[s.reg])
         if c in (0xb7, 0xbf): return ('movzw' if c == 0xb7 else 'movsw') + w, '%s, %s' % (s.ea(R16), regs[s.reg])
         if c in (0xbc, 0xbd): return ('bsf' if c == 0xbc else 'bsr') + w, '%s, %s' % (s.ea(regs), regs[s.reg])
+        if c in (0x0d, 0x18) and s.rm < 0:
+            m = ('prefetch', 'prefetchw')[s.reg] if c == 0x0d and s.reg < 2 else ('prefetchnta', 'prefetcht0', 'prefetcht1', 'prefetcht2')[s.reg] if c == 0x18 and s.reg < 4 else None
+            if not m: raise Unknown()
+            return m, s.ea(R32)
+        if c == 0x1f and s.reg == 0: return 'nop' + w, s.ea(regs)
+        if c == 0xc7 and s.reg == 1 and s.rm < 0: return 'cmpxchg8b', s.ea(R32)
+        if c == 0xae and not s.o16 and not s.rep:
+            m = ('fxsave', 'fxrstor', 'ldmxcsr', 'stmxcsr', None, None, None, 'clflush') if s.rm < 0 else (None,) * 5 + ('lfence', 'mfence', 'sfence')
+            if not m[s.reg]: raise Unknown()
+            return m[s.reg], s.ea(R32) if s.rm < 0 else ''
+        out = s.sse2(c)
+        if out: s.rep = 0; return out
         vec = XMM if s.o16 else MM
         if s.rep == 0 or c in MMX:
             if c in (0x71, 0x72, 0x73):
                 m = {0x71: {2: 'psrlw', 4: 'psraw', 6: 'psllw'}, 0x72: {2: 'psrld', 4: 'psrad', 6: 'pslld'},
-                     0x73: {2: 'psrlq', 6: 'psllq'}}[c].get(s.reg)
+                     0x73: {2: 'psrlq', 6: 'psllq', 3: s.o16 and 'psrldq', 7: s.o16 and 'pslldq'}}[c].get(s.reg)
                 if not m or s.rm < 0: raise Unknown()
                 return m, '$%s, %s' % (num(s.u(1)), vec[s.rm])
             if s.rep == 0 and c in MMX: return MMX[c], '%s, %s' % (s.ea(vec), vec[s.reg])

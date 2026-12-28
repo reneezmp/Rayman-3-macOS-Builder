@@ -3,7 +3,8 @@
 #define PK_GAME_H
 #include "cpu.h"
 typedef struct { const char *key, *name, *text; unsigned number; } PkReg;    /* key without HKEY_...; text, or a number if text is 0 */
-typedef struct { const char *file; const PkEntry *table; const int *n; } PkLibrary;       /* a library of the game's own, translated with recomp.py --table */
+typedef struct { const char *file; const PkEntry *table; const int *n; } PkLibrary;       /* a library of the game's own, translated with recomp.py --table. file: in the game's folder, also in a folder there */
+typedef struct { unsigned long long id; u32 size; const PkEntry *table; const int *n; u32 *base; } PkModule;       /* a small library that the game loads from its data; pk_modules is made by tools/build.sh */
 typedef struct {
   const char *name;                 /* for people, and for the folders in ~/Library */
   const char *exe;                  /* the program's file in the game's folder */
@@ -11,8 +12,11 @@ typedef struct {
   const char *volume;               /* the pretend disk's label */
   const char *const *modules;       /* libraries that the game may find, in small letters, without .dll; ends with 0 */
   const PkLibrary *libs;            /* the game's own libraries, in the order in which they start; ends with an empty one. May be 0 */
+  const PkModule *loaded;           /* pk_modules, if MODULES is set in tools/build.sh. The game's part tells with pk_module where one lies now */
   const PkReg *reg;                 /* registry values; ends with an empty one. May be 0 */
   int screen_w, screen_h;           /* the desktop's size that the game sees */
+  int waits;                       /* for PK_CLOCK: this game waits in a loop until some time has passed, so the test clock also moves there. 0 = exactly the same time each picture, as in recordings */
+  int most_pictures;                /* never more pictures in a second than this, also on faster screens (Direct3D 9). 0 = as many as the screen shows */
   int inner_w, inner_h;             /* the size of menus that the game shows in the middle of a larger black picture. The window then shows
                                        only the middle. 0 = the window always shows everything */
   int full_w, full_h;               /* the same for full-screen pictures that are smaller than the game's largest picture. May be 0 */
@@ -37,5 +41,6 @@ typedef struct {
   void (*first_start)(void);        /* the player's folder is ready: put settings there that are missing. May be 0 */
   const char *(*where)(void);       /* a line for the stop report, such as "level: 3". May be 0 */
 } PkGame;
-extern const PkGame pk_game;
+extern const PkGame pk_game; extern const PkModule pk_modules[];
+void pk_module(u32 at);               /* a module lies here in the game's memory, just as it came from the file and not yet moved */
 #endif

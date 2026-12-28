@@ -443,6 +443,9 @@ API(user32, GetWindowRect, 2) {
   Window *w = find_window(A(0)); if (!w || !A(1)) return 0;
   put_rect(A(1), w->x, w->y, w->x + w->w, w->y + w->h); return 1;
 }
+/* There is one screen, number 1. */
+API(user32, MonitorFromWindow, 2) { return 1; }
+API(user32, GetMonitorInfoA, 2) { u32 p = A(1); if (A(0) != 1 || !p) return 0; put_rect(p + 4, 0, 0, SW, SH); put_rect(p + 20, 0, 0, SW, SH); S32(p + 36, 1); if (L32(p) >= 72) strcpy((char *)M + p + 40, "\\\\.\\DISPLAY1"); return 1; }
 static int to_client(u32 h, u32 p, int sign) {
   Window *w = find_window(h); if (!w || !p) return 0;
   int x, y, cw, ch; client_area(w, &x, &y, &cw, &ch);
@@ -561,6 +564,7 @@ API(user32, GetAsyncKeyState, 1) {
 }
 API(user32, GetKeyState, 1) { u32 vk = A(0) & 0xffu; return (key_down[vk] ? 0x8000u : 0) | key_toggle[vk]; }
 API(user32, GetCursorPos, 1) { u32 p = A(0); mouse_init(); if (p) { S32(p, (u32)mouse_x); S32(p + 4, (u32)mouse_y); } return 1; }
+API(user32, mouse_event, 5) { (void)A(0); return 0; }      /* games use it to keep the screen saver away; the Mac's sleep is held off already */
 API(user32, SetCursorPos, 2) { pk_input_mouse((int)A(0), (int)A(1)); return 1; }
 API(user32, GetClipCursor, 1) { u32 p = A(0); if (p) put_rect(p, 0, 0, SW, SH); return 1; }
 API(user32, LoadKeyboardLayoutA, 2) { return 0x04090409u; }
@@ -677,6 +681,8 @@ API(user32, SystemParametersInfoA, 4) {
   switch (action) {
     case 0x10: if (p) S32(p, 0); return 1;
     case 0x11: case 0x61: return 1;
+    case 0x32: case 0x34: case 0x3a: return 1;             /* filter keys, toggle keys, sticky keys: off; the rest of the record stays */
+    case 0x33: case 0x35: case 0x3b: return 1;
     case 0x30: if (p) put_rect(p, 0, 0, SW, SH); return 1;
     default: pk_die("SystemParametersInfoA action %x is not written yet", action); return 0;
   }

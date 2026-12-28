@@ -1,4 +1,4 @@
-/* Files, virtual paths, ini files and the registry. */
+/* Files, virtual paths and ini files. */
 #define _DARWIN_C_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -99,6 +99,7 @@ void pk_mac_name(const char *in, char *out, size_t n) {
   out[at] = 0;
 }
 /* 0 if the name has a letter that the game cannot write. A letter and its accent may come apart (some Mac programs do that): they are joined. */
+int pk_wide_names;       /* a W function asks: names go out as UTF-8, with every letter */
 int pk_win_name(const char *in, char *out, size_t n) {
   static const struct { u16 mark; const char *plain; const u8 joined[13]; } marks[] = {
     {0x300, "AEIOUaeiou", {0xc0, 0xc8, 0xcc, 0xd2, 0xd9, 0xe0, 0xe8, 0xec, 0xf2, 0xf9}}, {0x301, "AEIOUYaeiouy", {0xc1, 0xc9, 0xcd, 0xd3, 0xda, 0xdd, 0xe1, 0xe9, 0xed, 0xf3, 0xfa, 0xfd}},
@@ -343,30 +344,16 @@ API(kernel32, CreateFileA, 7) {
   pk_last_error = existed && (disp == 2 || disp == 4) ? 183u : 0;
   return h;
 }
-API(kernel32, CreateFileW, 7) {
-  char path[4096]; u32 wp = A(0), a1 = A(1), a2 = A(2), a3 = A(3), a4 = A(4), a5 = A(5), a6 = A(6);
-  if (!wp) { pk_last_error = 3; return 0xffffffffu; }
-  int n = 0; for (; n + 1 < (int)sizeof path; n++) { u16 c = L16(wp + 2u * (u32)n); if (!c) break; path[n] = c < 0x100 ? (char)c : '?'; }
-  path[n] = 0;
-  u32 tmp = pk_guest_alloc(4096, 0); if (!tmp) { pk_last_error = 8; return 0xffffffffu; }
-  for (int i = 0; i <= n; i++) S8(tmp + (u32)i, (u8)path[i]);
-  u32 keep[8]; memcpy(keep, c->r, sizeof keep);
-  u32 q = c->r[4] - 32;
-  S32(q, 0x7f000000u); S32(q + 4, tmp); S32(q + 8, a1); S32(q + 12, a2); S32(q + 16, a3);
-  S32(q + 20, a4); S32(q + 24, a5); S32(q + 28, a6); c->r[4] = q;
-  u32 r = win_CreateFileA(c);
-  memcpy(c->r, keep, sizeof keep);
-  pk_guest_free(tmp);
-  return r;
-}
 API(kernel32, ReadFile, 5) {
   u32 h = A(0), buf = A(1), n = A(2), out = A(3);
   int fd = h == 8 ? 0 : -1; FH *fh = fh_get(h);
   if (fh) fd = fh->fd;
   if (fd < 0) { pk_last_error = 6; return 0; }
-  ssize_t got = read(fd, M + buf, n);
+  u32 o = A(4);      /* OVERLAPPED: Internal, InternalHigh, the place in the file (8), the event. Such a read is done at once, which Windows may do too */
+  ssize_t got = o ? pread(fd, M + buf, n, (off_t)L64(o + 8)) : read(fd, M + buf, n);
   if (got < 0) { pk_last_error = 5; return 0; }
   if (out) S32(out, (u32)got);
+  if (o) { S32(o, 0); S32(o + 4, (u32)got); if (L32(o + 16)) pk_signal_event(L32(o + 16) & ~1u); if (!got && n) { S32(o, 0xc0000011u); pk_last_error = 38; return 0; } }
   return 1;
 }
 API(kernel32, WriteFile, 5) {
@@ -374,13 +361,19 @@ API(kernel32, WriteFile, 5) {
   int fd = h == 0x0cu ? 1 : h == 0x10u ? 2 : -1; FH *fh = fh_get(h);
   if (fh) { if (!(fh->access & 2)) { pk_last_error = 5; return 0; } fd = fh->fd; }
   if (fd < 0) { pk_last_error = 6; return 0; }
-  size_t done = 0;
+  size_t done = 0; u32 o = fh ? A(4) : 0;        /* OVERLAPPED, as in ReadFile: written at once, at the place that it names */
   while (done < n) {
-    ssize_t put = write(fd, M + buf + (u32)done, n - done);
+    ssize_t put = o ? pwrite(fd, M + buf + (u32)done, n - done, (off_t)(L64(o + 8) + done)) : write(fd, M + buf + (u32)done, n - done);
     if (put <= 0) { if (fh) fh->bad = 1; if (out) S32(out, (u32)done); pk_last_error = 5; return 0; }
     done += (size_t)put;
   }
   if (out) S32(out, (u32)done);
+  if (o) { S32(o, 0); S32(o + 4, (u32)done); if (L32(o + 16)) pk_signal_event(L32(o + 16) & ~1u); }
+  return 1;
+}
+API(kernel32, GetOverlappedResult, 4) {
+  u32 o = A(1); if (A(2)) S32(A(2), L32(o + 4));
+  if (L32(o)) { pk_last_error = 38; return 0; }
   return 1;
 }
 API(kernel32, SetFilePointer, 4) {
@@ -992,7 +985,7 @@ API(kernel32, FindFirstFileA, 2) {
     struct stat st; if (stat(host, &st)) { pk_last_error = 2; return 0xffffffffu; }
     const char *base = strrchr(host, '/'); base = base ? base + 1 : host;
     f->exact = 1; f->attrs = S_ISDIR(st.st_mode) ? 0x10u : 0x20u; f->size = S_ISDIR(st.st_mode) ? 0 : (u32)st.st_size;
-    filetime_from_stat(&st, &f->ct, &f->at, &f->mt); if (!pk_win_name(base, f->name, sizeof f->name)) return 0xffffffffu;
+    filetime_from_stat(&st, &f->ct, &f->at, &f->mt); if (pk_wide_names) snprintf(f->name, sizeof f->name, "%s", base); else if (!pk_win_name(base, f->name, sizeof f->name)) return 0xffffffffu;
     f->used = 1; f->handle = 0x3000u + 4u * (u32)(f - finds); if (next_find(f, A(1))) { pk_last_error = 0; return f->handle; }
     f->used = 0; pk_last_error = 2; return 0xffffffffu;
   }
@@ -1052,39 +1045,6 @@ API(kernel32, GetModuleFileNameA, 3) {
 }
 
 
-/* The registry: the values that the game's description lists, read only. */
-#define REG_HANDLES 64
-static char reg_open[REG_HANDLES][256]; static int reg_n;
-static u32 reg_open_key(u32 hkey, u32 sub, u32 res) {
-  char s[256]; if (!gstr(sub, s, sizeof s)) return 2;
-  char full[512];
-  if (hkey >= 0x1200u && hkey < 0x1200u + (u32)reg_n) snprintf(full, sizeof full, "%s\\%s", reg_open[hkey - 0x1200u], s); else snprintf(full, sizeof full, "%s", s);
-  size_t l = strlen(full); while (l && full[l - 1] == '\\') full[--l] = 0;
-  for (const PkReg *r = pk_game.reg; r && r->key; r++) if (!strncasecmp(r->key, full, l) && (!r->key[l] || r->key[l] == '\\')) {
-    int i = 0; while (i < reg_n && strcasecmp(reg_open[i], full)) i++;
-    if (i == reg_n) { if (reg_n == REG_HANDLES) return 8; snprintf(reg_open[reg_n++], sizeof reg_open[0], "%s", full); }
-    if (res) S32(res, 0x1200u + (u32)i);
-    return 0;
-  }
-  return 2;
-}
-API(advapi32, RegOpenKeyA, 3) { return reg_open_key(A(0), A(1), A(2)); }
-API(advapi32, RegOpenKeyExA, 5) { return reg_open_key(A(0), A(1), A(4)); }
-API(advapi32, RegQueryValueExA, 6) {
-  u32 h = A(0) - 0x1200u, typep = A(3), datap = A(4), sizep = A(5); char name[256];
-  if (h >= (u32)reg_n || !gstr(A(1), name, sizeof name)) return 6;
-  for (const PkReg *r = pk_game.reg; r && r->key; r++) if (!strcasecmp(r->key, reg_open[h]) && !strcasecmp(r->name, name)) {
-    u32 need = r->text ? (u32)strlen(r->text) + 1 : 4;
-    if (typep) S32(typep, r->text ? 1 : 4);
-    if (datap && sizep && L32(sizep) < need) { S32(sizep, need); return 234; }
-    if (datap) { if (r->text) memcpy(M + datap, r->text, need); else S32(datap, r->number); }
-    if (sizep) S32(sizep, need);
-    return 0;
-  }
-  return 2;
-}
-API(advapi32, RegCloseKey, 1) { return 0; }
-
 /* Disk space. Games only want to know whether a saved game fits. 2 GB is the most that old programs expect. */
 API(kernel32, GetDiskFreeSpaceA, 5) {
   u32 sectors = A(1), bytes = A(2), clusters = A(3), total = A(4);
@@ -1097,3 +1057,4 @@ API(kernel32, GetDiskFreeSpaceExA, 4) {
   return 1;
 }
 API(kernel32, GetDriveTypeA, 1) { return 3; }                     /* a fixed disk */
+API(kernel32, GetLogicalDriveStringsA, 2) { if (A(0) < 5 || !A(1)) return 5; memcpy(M + A(1), "C:\\\0", 5); return 4; }

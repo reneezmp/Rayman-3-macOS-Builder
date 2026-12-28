@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include "win.h"
+#include "game.h"
 
 #define MAX_THREADS 64
 #define MAX_SYNC 128
@@ -33,9 +34,9 @@ static Thread *g_cur;
 static int next_tid = 1, threads_inited, main_started;
 static u64 tls_used;
 static u64 start_ns;
+static u32 asked[64][2];
 static int fixed_clock, clock_rate = 17, picture_limit;
 static u32 pictures;
-static u32 asked[64][2];
 /* The sound thread, and its walk along with the pictures (pk_sound_paced) */
 int pk_sound_paced; static int sound_tid;
 static pthread_cond_t sound_go = PTHREAD_COND_INITIALIZER, sound_done = PTHREAD_COND_INITIALIZER;
@@ -164,7 +165,7 @@ static Thread *thread_new(int is_main, u32 start, u32 param, u32 req_stack) {
     if (t->stack_bottom < PK_STACKS_END) pk_die("too many guest threads");
   }
   t->teb = PK_TEB + 0x1000u * (u32)slot;
-  memset(&t->c, 0, sizeof t->c); t->c.cw = 0x27f; t->c.fs = t->teb;
+  memset(&t->c, 0, sizeof t->c); t->c.cw = 0x27f; t->c.mxcsr = 0x1f80; t->c.fs = t->teb;
   S32(t->teb, 0xffffffffu); S32(t->teb + 4, t->stack_top); S32(t->teb + 8, t->stack_bottom); S32(t->teb + 0x18, t->teb);
   if (is_main) { t->c.r[4] = t->stack_top - 4; S32(t->c.r[4], PK_TOKENS); }
   else { S32(t->stack_top - 4, param); S32(t->stack_top - 8, PK_TOKENS); t->c.r[4] = t->stack_top - 8; }
@@ -397,6 +398,7 @@ API(kernel32, Sleep, 1) {
       take_locked(self); pthread_mutex_unlock(&m); return 0;
     }
   }
+  if (fixed_clock && pk_game.waits && self->is_main) asked[self - threads][1] += 8;        /* a game that waits for the time to pass gets there */
   pthread_mutex_lock(&m); g_cur = 0; pk_set_current(0, 0); pass_locked(); pthread_mutex_unlock(&m);
   if (ms) sleep_ns((u64)ms * 1000000ull);
   take_baton(self); return 0;
@@ -470,17 +472,18 @@ const char *pk_thread_kind(void) {
   if (sound_tid && tid == sound_tid) return "sound";
   return "worker";
 }
+static u32 waited;        /* fixed clock: what waits longer than a picture have added, so that the clock never goes back */
 u32 pk_clock_ms(void) {
   if (!fixed_clock) return 5000000u + (u32)((now_ns() - start_ns) / 1000000ull);
   int slot = clock_slot(g_cur);
   if (asked[slot][0] != pictures) { asked[slot][0] = pictures; asked[slot][1] = 0; }
-  return 5000000u + pictures * (u32)clock_rate + ++asked[slot][1] / 64;
+  return 5000000u + waited + pictures * (u32)clock_rate + ++asked[slot][1] / 64;
 }
 u32 pk_clock_read(void) {
   if (!fixed_clock) return 5000000u + (u32)((now_ns() - start_ns) / 1000000ull);
   int slot = clock_slot(g_cur);
   u32 n = asked[slot][0] == pictures ? asked[slot][1] : 0;
-  return 5000000u + pictures * (u32)clock_rate + n / 64;
+  return 5000000u + waited + pictures * (u32)clock_rate + n / 64;
 }
 void pk_clock_skip(void) { asked[clock_slot(g_cur)][1] += 64; }     /* fixed clock: nothing to do, a millisecond passes */
 int pk_clock_fixed(void) { return fixed_clock; }
@@ -489,6 +492,7 @@ u64 pk_start_ns(void) { return start_ns ? start_ns : now_ns(); }
 u32 pk_clock_pictures(void) { return pictures; }
 int pk_clock_present(void) {
   hook_run(1);
+  if (fixed_clock && pk_game.waits && clock_rate > 0) { int slot = clock_slot(g_cur); u32 n = asked[slot][0] == pictures ? asked[slot][1] / 64 : 0; if (n > (u32)clock_rate) waited += n - (u32)clock_rate; }
   pictures++;
   if (fixed_clock && pk_sound_paced) {
     pthread_mutex_lock(&m);

@@ -7,14 +7,14 @@
 #include <time.h>
 #include "game.h"
 #include "gfx.h"
-#include "d3d8.h"
+#include "display.h"
 #include "mac.h"
 
 static u64 now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 static void update_drawable(void);
 static void request_game_close(void);
 static void focus_changed(int active);
-static void mouse_activity(void);
+static void mouse_activity(void), mouse_moved(NSEvent *e), mouse_button(NSEvent *e, int down), mouse_wheel(NSEvent *e), mouse_hold(int on);
 static void cursor_show(void);
 static void key_event(NSEvent *e, int down);
 static void keep_place(void);
@@ -49,10 +49,19 @@ static int vsync = 1;
   self.tracking = [[NSTrackingArea alloc] initWithRect:NSZeroRect options:(NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect) owner:self userInfo:nil];
   [self addTrackingArea:self.tracking];
 }
-- (void)mouseMoved:(NSEvent *)e { mouse_activity(); }
+- (void)mouseMoved:(NSEvent *)e { mouse_activity(); mouse_moved(e); }
+- (void)mouseDragged:(NSEvent *)e { mouse_moved(e); }
+- (void)rightMouseDragged:(NSEvent *)e { mouse_moved(e); }
+- (void)otherMouseDragged:(NSEvent *)e { mouse_moved(e); }
+- (void)mouseUp:(NSEvent *)e { mouse_button(e, 0); }
+- (void)rightMouseDown:(NSEvent *)e { mouse_button(e, 1); }
+- (void)rightMouseUp:(NSEvent *)e { mouse_button(e, 0); }
+- (void)otherMouseDown:(NSEvent *)e { mouse_button(e, 1); }
+- (void)otherMouseUp:(NSEvent *)e { mouse_button(e, 0); }
+- (void)scrollWheel:(NSEvent *)e { mouse_wheel(e); }
 - (void)mouseEntered:(NSEvent *)e { mouse_activity(); }
 - (void)mouseExited:(NSEvent *)e { cursor_show(); }
-- (void)mouseDown:(NSEvent *)e { [self.window makeFirstResponder:self]; }
+- (void)mouseDown:(NSEvent *)e { [self.window makeFirstResponder:self]; mouse_button(e, 1); }
 - (void)keyDown:(NSEvent *)e { key_event(e, 1); }
 - (void)keyUp:(NSEvent *)e { key_event(e, 0); }
 - (void)flagsChanged:(NSEvent *)e { key_event(e, 2); }
@@ -114,7 +123,36 @@ static void mouse_activity(void) {
   g_mouse_inside = 1;
   g_last_mouse_move = (double)now_ns() / 1000000000.0;
 }
+/* ---- the mouse as a game with a free camera wants it: how far it moved. While the game holds it the arrow is hidden and stays where it is.
+   The player gets it back with the Cmd key or by leaving the program, and gives it again with a click. ---- */
+static pthread_mutex_t g_mouse_lock = PTHREAD_MUTEX_INITIALIZER;
+static double g_moved[3]; static u8 g_buttons[8], g_buttons_seen[8]; static int g_mouse_wanted, g_mouse_held, g_mouse_free;
+static struct { u32 pic; int button, x, y; } mouse_events[1024]; static int n_mouse_events;        /* PK_KEYS: "picture mouse dx dy", "picture button number down" */
+static void mouse_hold(int on) {
+  if (on == g_mouse_held) return;
+  g_mouse_held = on; CGAssociateMouseAndMouseCursorPosition(!on);
+  if (on && !g_cursor_hidden) { [NSCursor hide]; g_cursor_hidden = 1; } else if (!on) cursor_show();
+}
+static void mouse_check(void) { mouse_hold(g_mouse_wanted && !g_mouse_free && g_window && [g_window isKeyWindow] && [NSApp isActive]); }
+static void mouse_moved(NSEvent *e) {
+  if (!g_mouse_held) return;
+  pthread_mutex_lock(&g_mouse_lock); g_moved[0] += e.deltaX; g_moved[1] += e.deltaY; pthread_mutex_unlock(&g_mouse_lock);
+}
+static void mouse_button(NSEvent *e, int down) {
+  if (down && g_mouse_wanted && g_mouse_free) { g_mouse_free = 0; mouse_check(); return; }      /* this click only gives the mouse back */
+  NSInteger n = e.buttonNumber; if (n < 0 || n > 7) return;
+  pthread_mutex_lock(&g_mouse_lock); g_buttons[n] = down ? 0x80 : 0; if (down) g_buttons_seen[n] = 0x80; pthread_mutex_unlock(&g_mouse_lock);
+}
+static void mouse_wheel(NSEvent *e) { pthread_mutex_lock(&g_mouse_lock); g_moved[2] += e.scrollingDeltaY * (e.hasPreciseScrollingDeltas ? 12 : 120); pthread_mutex_unlock(&g_mouse_lock); }
+void pk_mouse_want(int on) { if (g_mouse_wanted == on) return; g_mouse_wanted = on; dispatch_async(dispatch_get_main_queue(), ^{ mouse_check(); }); }
+void pk_mouse_read(int moved[3], u8 buttons[8]) {
+  pthread_mutex_lock(&g_mouse_lock);
+  for (int i = 0; i < 3; i++) { moved[i] = (int)g_moved[i]; g_moved[i] -= moved[i]; }            /* the rest counts next time */
+  for (int i = 0; i < 8; i++) buttons[i] = g_buttons[i] | g_buttons_seen[i]; memset(g_buttons_seen, 0, 8);
+  pthread_mutex_unlock(&g_mouse_lock);
+}
 static void update_cursor(void) {
+  mouse_check(); if (g_mouse_held) return;
   if (!g_window) { cursor_show(); return; }
   BOOL full = (g_window.styleMask & NSWindowStyleMaskFullScreen) != 0;
   double idle = (double)now_ns() / 1000000000.0 - g_last_mouse_move;
@@ -126,6 +164,7 @@ static void focus_changed(int active) {
   if (g_focus_active == active) return;
   g_focus_active = active;
   if (active) {
+    g_mouse_free = 0; mouse_check();
     if (g_window && g_view) g_mouse_inside = NSPointInRect(g_window.mouseLocationOutsideOfEventStream, g_view.bounds);
     g_last_mouse_move = (double)now_ns() / 1000000000.0;
   } else {
@@ -133,7 +172,8 @@ static void focus_changed(int active) {
     memset(g_keys, 0, sizeof g_keys); memset(g_release_due, 0, sizeof g_release_due);
     pthread_mutex_unlock(&g_key_lock);
     g_mouse_inside = 0;
-    cursor_show();
+    pthread_mutex_lock(&g_mouse_lock); memset(g_buttons, 0, 8); pthread_mutex_unlock(&g_mouse_lock);
+    mouse_hold(0); cursor_show();
   }
   if (!active && (getenv("PK_PICTURES") || g_close_requested)) return;      /* games pause in the background: good for playing, but a test must go on */
   pk_input_active(active);
@@ -191,6 +231,7 @@ static void modifiers(NSEventModifierFlags f) {
 static void key_event(NSEvent *e, int down) {
   pthread_mutex_lock(&g_key_lock);
   int cmd = (e.modifierFlags & NSEventModifierFlagCommand) != 0;
+  if (cmd && g_mouse_held) { g_mouse_free = 1; mouse_hold(0); }
   if (cmd) for (int i = 0; i < 256; i++) set_key((u8)i, 0);   /* macOS does not report releases while Cmd is down */
   if (down == 2) { if (!cmd) modifiers(e.modifierFlags); }
   else if (e.keyCode < 128 && !(cmd && down)) {
@@ -217,7 +258,12 @@ static void load_key_events(void) {
   FILE *f = fopen(p, "r"); if (!f) pk_die("cannot open %s", p);
   char line[256];
   while (fgets(line, sizeof line, f)) {
-    unsigned pic, key, down;
+    unsigned pic, key, down; int x, y;
+    if (sscanf(line, "%u mouse %d %d", &pic, &x, &y) == 3 || sscanf(line, "%u button %d %d", &pic, &x, &y) == 3) {
+      if (n_mouse_events == 1024) pk_die("too many PK_KEYS lines for the mouse");
+      int b = strstr(line, "button") != 0; if (b && (x < 0 || x > 7)) pk_die("PK_KEYS: no mouse button %d", x);
+      mouse_events[n_mouse_events].pic = pic; mouse_events[n_mouse_events].button = b; mouse_events[n_mouse_events].x = x; mouse_events[n_mouse_events++].y = y; continue;
+    }
     if (sscanf(line, "%u %u %u", &pic, &key, &down) != 3) continue;
     if (key > 255) pk_die("PK_KEYS key %u is not a DirectInput key", key);
     if (n_key_events >= MAX_KEY_EVENTS) pk_die("too many PK_KEYS lines");
@@ -227,6 +273,9 @@ static void load_key_events(void) {
   fclose(f);
 }
 static void apply_key_events(u32 pic) {
+  pthread_mutex_lock(&g_mouse_lock);
+  for (int i = 0; i < n_mouse_events; i++) if (mouse_events[i].pic == pic) { if (mouse_events[i].button) g_buttons[mouse_events[i].x] = mouse_events[i].y ? 0x80 : 0; else { g_moved[0] += mouse_events[i].x; g_moved[1] += mouse_events[i].y; } }
+  pthread_mutex_unlock(&g_mouse_lock);
   if (!n_key_events) return;
   pthread_mutex_lock(&g_key_lock);
   for (u32 i = 0; i < n_key_events; i++) if (key_events[i].pic == pic) g_keys[key_events[i].key] = key_events[i].down ? 0x80 : 0;
@@ -290,6 +339,15 @@ void pk_window_create(void *metal_device) { @autoreleasepool {
   if ([w isKeyWindow]) focus_changed(1);
 } }
 
+void pk_screen_room(int *w, int *h) { @autoreleasepool {
+  const char *hidden = getenv("PK_HIDDEN"); NSScreen *screen = hidden && strcmp(hidden, "0") ? nil : NSScreen.mainScreen; *w = *h = 0; if (!screen) return;
+  CGDirectDisplayID id_ = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue]; NSSize s = screen.frame.size; double top = 0, wide = s.width * screen.backingScaleFactor;
+  if (@available(macOS 12, *)) top = screen.safeAreaInsets.top;
+  CFArrayRef all = CGDisplayCopyAllDisplayModes(id_, (__bridge CFDictionaryRef)@{(__bridge id)kCGDisplayShowDuplicateLowResolutionModes: @YES});
+  for (CFIndex i = 0; all && i < CFArrayGetCount(all); i++) { CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(all, i); if (CGDisplayModeGetIOFlags(m) & 0x02000000) wide = (double)CGDisplayModeGetPixelWidth(m); }   /* the panel's own dots */
+  if (all) CFRelease(all);
+  *w = (int)wide & ~1; *h = (int)(wide * (s.height - top) / s.width + 0.5) & ~1;
+} }
 void pk_window_open(void) { @autoreleasepool {
   static GfxAppDelegate *d; d = [GfxAppDelegate new];
   [NSApplication sharedApplication]; NSApp.activationPolicy = NSApplicationActivationPolicyRegular; NSApp.delegate = d;

@@ -109,6 +109,7 @@ typedef struct { float diffuse[4], emissive[4], ambient[4], scene[4]; int n, ver
 @property (strong) NSMutableDictionary<NSNumber *, id<MTLTexture>> *palettes;
 @property (assign) u32 used_picture;
 @property (assign) u32 dirty;
+@property (assign) int same;                  /* 0 = not looked yet, else see same_everywhere */
 @end
 @implementation GfxTexture
 @end
@@ -717,7 +718,7 @@ void gfx_clear_rect(u32 x0, u32 y0, u32 x1, u32 y1, u32 flags, u32 color, float 
 void gfx_texture_changed(u32 obj, u32 level) {
   begin_picture();
   GfxTexture *g = textures[[NSNumber numberWithUnsignedInt:obj]];
-  if (g) g.dirty |= 1u << level;
+  if (g) { g.dirty |= 1u << level; if (!level) g.same = 0; }
 }
 void gfx_buffer_changed(u32 obj) {
   begin_picture();
@@ -933,6 +934,41 @@ static int rhw_covers_width(Device *d, u32 start, u32 n, int indexed, const VDec
   float b[4]; if (!rhw_bounds(d, start, n, indexed, vd, b)) return 0;
   return b[0] <= 0.5f && b[2] >= (float)GW - 0.5f;
 }
+/* What a picture has in common everywhere: 3 = colour and opacity, 2 = only the opacity, 1 = nothing. */
+static int same_everywhere(u32 obj) {
+  Texture *t = get_texture(obj); GfxTexture *g = gfx_texture(obj); if (!t->levels) return 1;
+  if (!g.same) {
+    Surface *s = get_surface(t->surfaces[0]); u32 n = format_bytes(s->format); int same = s->width * n <= s->pitch ? 3 : 1; const u8 *first = M + s->data;
+    for (u32 y = 0; same > 1 && y < s->height; y++) for (u32 x = 0; same > 1 && x < s->width; x++) {
+      const u8 *q = first + (size_t)y * s->pitch + x * n; if (!memcmp(q, first, n)) continue;
+      same = s->format == 21 && q[3] == first[3] ? 2 : 1;
+    }
+    g.same = same;
+  }
+  return g.same;
+}
+/* Does a texture stage's sum use the picture (2)? D3DTOP: 1 = off, 2 = only the first argument, 3 = only the second. */
+static int uses_picture(u32 op, u32 a1, u32 a2) { return op == 1 ? 0 : op == 2 ? a1 == 2 : op == 3 ? a2 == 2 : a1 == 2 || a2 == 2; }
+/* Is what one sees of this shape one colour, or a blend of its corners' colours? Without a picture it is a plain shape. Some fades (a game over)
+   carry a picture that nobody sees: the stage does not use it, or it is the same everywhere, or black corners cover it. */
+static int looks_plain(Device *d, u32 start, u32 n, int indexed, const VDecl *vd, u32 fmt, u32 op0, u32 op1) {
+  u32 obj = d->textures[0]; if (!obj) return 1;
+  const u32 *t = d->texstage[0]; u32 a1 = t[D3DTSS_COLORARG1], a2 = t[D3DTSS_COLORARG2];
+  if (op1 != 1) return 0;
+  int colour = uses_picture(op0, a1, a2), opacity = op0 != 1 && uses_picture(t[D3DTSS_ALPHAOP], t[D3DTSS_ALPHAARG1], t[D3DTSS_ALPHAARG2]);
+  if (!colour && !opacity) return 1;
+  int same = same_everywhere(obj);
+  if (opacity && same < 2) return 0;
+  if (!colour || same == 3) return 1;
+  if (!(fmt & 0x40) || (op0 != 4 && op0 != 5) || a1 + a2 > 3 || a1 == a2) return 0;       /* picture (2) x corner colour (0 or 1) */
+  Buffer *vb = get_buffer(d->streams[0][0]), *ib = indexed ? get_buffer(d->indices) : 0; u32 stride = d->streams[0][1];
+  for (u32 k = 0; k < n; k++) {
+    u32 vi = indexed ? L16(ib->data + (start + k) * 2) + d->base_vertex : start + k;
+    if ((u64)vi * stride + vd->col_off + 4 > vb->size) return 0;
+    if (L32(vb->data + vi * stride + vd->col_off) & 0xffffff) return 0;
+  }
+  return 1;
+}
 /* A story video's frame is zoomed so its width fills the target; on while the game draws one (gfx_video_draw). */
 void gfx_video_draw(int on) { video_on = on; }
 /* Temporary: print what a draw is and where its first vertices land, for the display work. */
@@ -943,6 +979,7 @@ static void debug_draw(u32 pic, Device *d, u32 vs, u32 fmt, int rhw, int indexed
   Buffer *ib = indexed ? get_buffer(d->indices) : 0;
   const u32 *vp = d->viewport;
   fprintf(stderr, "DRAW pic=%u vs=%08x fmt=%08x rhw=%d p34=%g p44=%g vp=%u,%u,%u,%u tex=%08x", pic, vs, fmt, rhw, m34, m44, vp[0], vp[1], vp[2], vp[3], d->textures[0]);
+  for (int i = 0; i < 2; i++) { const u32 *s = d->texstage[i]; if (i && s[D3DTSS_COLOROP] == 1) break; fprintf(stderr, " s%d=%u(%x,%x)/%u(%x,%x)", i, s[1], s[2], s[3], s[4], s[5], s[6]); }
   if (vb && d->streams[stream][1] >= vd->pos_off + (rhw ? 16u : 12u)) {
     for (int i = 0; i < 4; i++) {
       u32 vi = start + (u32)i + (indexed ? (ib ? L16(ib->data + (start + (u32)i) * 2) + d->base_vertex : 0) : 0);
@@ -951,6 +988,7 @@ static void debug_draw(u32 pic, Device *d, u32 vs, u32 fmt, int rhw, int indexed
       const u8 *q = M + vb->data + (u64)vi * d->streams[stream][1] + vd->pos_off; float x, y, z, w = 0;
       memcpy(&x, q, 4); memcpy(&y, q + 4, 4); memcpy(&z, q + 8, 4); if (rhw) memcpy(&w, q + 12, 4);
       fprintf(stderr, " (%g,%g,%g%s)", x, y, z, rhw ? ",w" : "");
+      if (fmt == 0x144 && d->streams[stream][1] >= 28) { u32 colour; float t[2]; memcpy(&colour, q + 16, 4); memcpy(t, q + 20, 8); fprintf(stderr, "{%08x %g %g}", colour, t[0], t[1]); }
     }
   }
   fprintf(stderr, "\n");
@@ -1043,7 +1081,7 @@ void gfx_draw(Device *d, u32 prim, u32 start, u32 count, int indexed) {
   if (!enc) pass(0, 0, 0, 0);
   u32 AX, AY, AW, AH; pk_display_area(&AX, &AY, &AW, &AH);
   int wide3d = is3d && pk_display_wide();
-  int plain = rhw && d->textures[0] == 0 && rhw_covers_width(d, start, n, indexed, &vd), effect = plain && pk_display_wide();
+  int plain = rhw && rhw_covers_width(d, start, n, indexed, &vd) && looks_plain(d, start, n, indexed, &vd, fmt, op0, op1), effect = plain && pk_display_wide();
   float vbox[4];
   int video = pk_display_wide() && video_on && rhw && rhw_bounds(d, start, n, indexed, &vd, vbox);
   u32 mx, my, mw, mh;

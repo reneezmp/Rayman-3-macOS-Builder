@@ -223,6 +223,8 @@ static u32 texture_new(Device *d, u32 width, u32 height, u32 levels, u32 usage, 
   return o;
 }
 static Buffer *buffer_new(u32 device, u32 size, u32 usage, u32 fvf, u32 format, u32 pool) {
+  /* A game's sum can go below zero, for example for a surface with one row: Direct3D refuses that, and the game goes on without it. */
+  if (!size || size > 0xffffffffu - (u32)sizeof(Buffer)) return 0;
   u32 o = com_new(&buffer_kind, (u32)sizeof(Buffer) + size); if (!o) return 0;
   Buffer *b = (Buffer *)(M + o);
   b->device = device; b->size = size; b->usage = usage; b->fvf = fvf; b->format = format; b->pool = pool;

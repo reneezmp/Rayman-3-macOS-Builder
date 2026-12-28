@@ -43,11 +43,13 @@ When you are happy with the app, **Empty the work folder** gives the space back.
 - To bring saves from the Windows version, use **Import Saves…** in the Rayman 3 menu.
 - Please do not share the app you make: it contains the game.
 
-## What is new (23 December 2026)
-- No more coloured lines beside the black bars or colour beside the menus
-- An imported save whose name exists already is kept beside the old one, with a new name ("ANNA2")
-- The app's menus and trophies also speak Brazilian Portuguese
-- Inside, the app now uses the same shared parts as our [Pharaoh builder](https://github.com/reneezmp/Pharaoh-macOS-Builder)
+## What is new (28 December 2026)
+- On older Intel Macs, the game no longer stops at the end of one of the tower levels. If yours did, please update.
+- "Game over" now darkens the whole width of a widescreen picture
+- A menu for the controller's buttons: automatic, Nintendo or Xbox. It decides which button confirms and which goes back in the game's menus.
+
+Before, on 23 December: no more coloured lines beside the black bars or the menus, imported saves that keep both copies, menus and trophies in
+Brazilian Portuguese, and the same shared parts as our [Pharaoh builder](https://github.com/reneezmp/Pharaoh-macOS-Builder).
 
 ## What has been tested
 
@@ -56,7 +58,7 @@ When you are happy with the app, **Empty the work folder** gives the space back.
 | MacBook Air, M4 | 27 | works |
 | MacBook 12", 2017, Intel Core m3 | 14 (through OpenCore Legacy Patcher) | works |
 
-The MacBook result is from the first version. The new one has been played on the Air; its Intel half passed our automatic checks there too.
+The new version has been played on both.
 
 macOS 11, 12 and 13 should work, but nobody has tried them yet. Nobody has yet played this version from beginning to end either.
 If you do either, please say so in an issue, even if everything went well.

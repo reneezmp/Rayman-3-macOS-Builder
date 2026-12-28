@@ -75,6 +75,8 @@ T = {
                     "Ce n'est ni le programme d'installation GOG {of_fr}, ni le dossier du jeu installé. Choisissez le fichier dont le nom commence par {prefix}, ou le dossier du jeu installé."),
     'source_damaged': ('The installer is damaged or incomplete: its data does not check out. Download {name} again from GOG, then choose the new installer.',
                        "Le programme d'installation est endommagé ou incomplet : ses données ne sont pas valables. Téléchargez de nouveau {name} depuis GOG, puis choisissez le nouveau programme d'installation."),
+    'source_part': ('This installer comes in several files, and "{part}" is not there or is not complete. Put all of them in the same folder, with the names that GOG gave them; if that does not help, download "{part}" again. Then try again.',
+                    'Ce programme d\'installation est en plusieurs fichiers, et «\u00a0{part}\u00a0» est absent ou incomplet. Mettez-les tous dans le même dossier, avec les noms donnés par GOG ; si cela ne suffit pas, téléchargez de nouveau «\u00a0{part}\u00a0». Puis réessayez.'),
     'source_version': ('This is another version of {name}. This builder only works with the GOG version {version}.',
                        "C'est une autre version {of_fr}. Ce programme ne fonctionne qu'avec la version GOG {version}."),
     'source_incomplete': ('Some game files are missing or changed in this folder. Choose the installer, or a complete installed game folder.',
@@ -389,6 +391,8 @@ def check_source(src):
             names = inno.open_installer(f, os.path.getsize(src)).names()
     except inno.Other:
         raise Fail('source-kind', 'source_kind')
+    except inno.Missing as e:
+        raise Fail('source-damaged', 'source_part', part=e.name)
     except Bad:
         raise Fail('source-damaged', 'source_damaged')
     if PROGRAM_FILE not in names:                                    # the shop's installer of another game
@@ -584,6 +588,8 @@ def unpack():
             unpack_installer(C['source'], tmp)
         else:
             copy_folder(C['source'], tmp)
+    except inno.Missing as e:
+        raise Fail('source-damaged', 'source_part', part=e.name)
     except Bad:
         raise Fail('source-damaged', 'source_damaged')
     if not verify_game(tmp):
@@ -603,7 +609,7 @@ def forget_old_objects():
         found = sorted(os.path.join(d, n) for d, _, names in os.walk(folder) for n in names if not n.startswith('.'))
         return ' '.join(os.path.relpath(p, folder) + ' ' + sha256file(p) for p in found)
     rt, tools = os.path.join(ROOT, 'kit', 'runtime'), os.path.join(ROOT, 'kit', 'tools')
-    base = [C['clang'], sha256file(os.path.join(rt, 'cpu.h')), sha256file(os.path.join(ROOT, 'tools', 'build.sh')), sha256file(os.path.join(ROOT, 'game', 'hooks.json')), content(tools)]
+    base = [C['clang'], sha256file(os.path.join(rt, 'cpu.h')), sha256file(os.path.join(rt, 'sse.h')), sha256file(os.path.join(ROOT, 'tools', 'build.sh')), sha256file(os.path.join(ROOT, 'game', 'hooks.json')), content(tools)]
     keys = [hashlib.sha256(' '.join(base).encode()).hexdigest(),
             hashlib.sha256((content(rt) + content(os.path.join(ROOT, 'game'))).encode()).hexdigest()]
     mark = os.path.join(build, 'made-from')

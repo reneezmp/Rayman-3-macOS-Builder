@@ -2,7 +2,8 @@
 #   NAME    the program to make (build/<NAME>)          EXE    the game's program, in its folder
 #   LIBS    the game's own libraries that are translated too: (FILE.DLL name ...); name is the table's (PkGame.libs)
 #   PARTS   the kit's folders in runtime/ that this game needs        FRAMEWORKS   the Mac's frameworks for them, besides AppKit
-#   KIT     the kit's folder
+#   MODULES libraries inside the game's data files, see tools/modules.py: (marker file ...); files may be patterns
+#   KIT     the kit's folder                            SSE    1: the program needs a CPU with SSE
 # From outside:
 # PK_GAME, PK_BUILD: the folders of the game's files and of the results (default private/game and build)
 # PK_CHIPS: arm64, x86_64 or both (default: this Mac's). PK_EXPECT: a file with the hash that the translation must have.
@@ -17,8 +18,20 @@ translate() { # program folder recomp options...: decode and translate one of th
   mkdir -p $g; /usr/bin/python3 -I $KIT/tools/recomp.py $g.pkl $g $@; touch $g/done
 }
 run=(); images=(gen)
-translate $G/$EXE $B/gen --hooks game/hooks.json & run+=($!)
-for f n in $LIBS; do images+=($n); translate $G/$f $B/$n --table $n & run+=($!); done
+translate $G/$EXE $B/gen --hooks game/hooks.json ${SSE:+--sse} & run+=($!)
+for f n in $LIBS; do images+=($n); translate $G/$f $B/$n --table $n ${SSE:+--sse} & run+=($!); done
+if (( ${#MODULES} )); then
+  mf=($G/$~^MODULES[2,-1]); new=(); for f in $mf $KIT/tools/modules.py; do [[ $B/modules/modules.txt -nt $f ]] || new+=($f); done
+  (( ${#new} )) && /usr/bin/python3 -I $KIT/tools/modules.py $B/modules $MODULES[1] $mf
+  while read n id size rest; do
+    images+=(m$n); while (( ${#$(jobs -r)} && $(jobs -r | wc -l) >= $(sysctl -n hw.ncpu) )); do sleep 0.02; done
+    translate $B/modules/$n.dll $B/m$n --table m$n --moving ${SSE:+--sse} > /dev/null & run+=($!)
+  done < $B/modules/modules.txt
+  images+=(mlist); mkdir -p $B/mlist
+  { print -r '#include "game.h"'; awk '{printf "extern const PkEntry m%d_table[]; extern const int m%d_table_n; extern u32 m%d_base;\n",$1,$1,$1}' $B/modules/modules.txt
+    print 'const PkModule pk_modules[]={'; awk '{printf "{0x%sull,0x%s,m%d_table,&m%d_table_n,&m%d_base},\n",$2,$3,$1,$1,$1}' $B/modules/modules.txt; print '{0}};' } > $B/mlist/new
+  cmp -s $B/mlist/new $B/mlist/table.c || cp $B/mlist/new $B/mlist/table.c; for f in part_000.c funcs.h; do [[ -f $B/mlist/$f ]] || print '/* nothing */' > $B/mlist/$f; done
+fi
 for p in $run; do wait $p; done
 if [[ -n $PK_EXPECT && $(/usr/bin/python3 -I $KIT/builder/translation_hash.py $B $images) != $(<$PK_EXPECT) ]]; then echo @wrong-translation; exit 1; fi
 dirs=($KIT/runtime $KIT/runtime/$^PARTS $PWD/game)
@@ -30,13 +43,13 @@ jobs_n=$(sysctl -n hw.ncpu)
 one() { # arch source object header...: compile only when something changed
   local a=$1 src=$2 obj=$3 h; shift 3
   if [[ $obj -nt $src ]]; then for h in $@; do [[ $obj -nt $h ]] || break; done; [[ $obj -nt $h ]] && return 0; fi
-  local x=(); [[ $src == *.m ]] && x=(-fobjc-arc)
+  local x=(); [[ $src == *.m ]] && x=(-fobjc-arc); [[ $src == $B/* ]] && x=(-DPK_GENERATED)
   clang -arch $a -isysroot $SDK -mmacosx-version-min=11.0 -O2 ${=FL[$a]} $x -I$^dirs -ffp-contract=off -fno-strict-aliasing -w -c $src -o $obj || { rm -f $obj; return 1 }
 }
 for a in $arches; do
   mkdir -p $B/$a/$^images $B/$a/rt; fail=0; run=()
   for s in $gen; do
-    one $a $s $B/$a/${s:h:t}/${s:t:r}.o $KIT/runtime/cpu.h ${s:h}/funcs.h & run+=($!)
+    one $a $s $B/$a/${s:h:t}/${s:t:r}.o $KIT/runtime/cpu.h $KIT/runtime/sse.h ${s:h}/funcs.h & run+=($!)
     (( ${#run} < jobs_n )) || { wait $run[1] || fail=1; shift run }
   done
   for s in $rt; do

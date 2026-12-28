@@ -13,12 +13,14 @@ NSString *pk_say(const char *en, const char *fr, const char *pt) {
 static void item(NSMenu *m, NSString *title, SEL s, NSString *k, NSEventModifierFlags f) {
   NSMenuItem *i = [m addItemWithTitle:title action:s keyEquivalent:k]; if (f) i.keyEquivalentModifierMask = f;
 }
+void (*pk_more_menu)(void *app_menu);
 void pk_menu_bar(void) {
   has_window = 1;
   NSString *name = [NSString stringWithUTF8String:pk_game.name];
   NSMenu *bar = [NSMenu new], *app = [NSMenu new], *show = [[NSMenu alloc] initWithTitle:pk_say("View", "Présentation", "Visualizar")];
   item(app, [NSString stringWithFormat:pk_say("About %@", "À propos de %@", "Sobre o %@"), name], @selector(orderFrontStandardAboutPanel:), @"", 0);
   pk_app_menu((__bridge void *)app);
+  if (pk_more_menu) pk_more_menu((__bridge void *)app);
   [app addItem:NSMenuItem.separatorItem];
   item(app, [NSString stringWithFormat:pk_say("Hide %@", "Masquer %@", "Ocultar %@"), name], @selector(hide:), @"h", 0);
   item(app, pk_say("Hide Others", "Masquer les autres", "Ocultar Outros"), @selector(hideOtherApplications:), @"h", NSEventModifierFlagCommand | NSEventModifierFlagOption);

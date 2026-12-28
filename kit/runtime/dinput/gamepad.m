@@ -1,11 +1,13 @@
 /* The GameController half of DirectInput: one controller, read into the XInput-shaped state. */
 #import <GameController/GameController.h>
+#import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
 #include <strings.h>
 #include "dinput.h"
+#include "mac.h"
 
 static int pressed(GCControllerButtonInput *b) { return b && b.isPressed; }
 static i16 axis16(float v) {
@@ -72,3 +74,38 @@ int pk_pad_read(PkPadState *out) {
   out->rx = axis16(g.rightThumbstick.xAxis.value); out->ry = axis16(g.rightThumbstick.yAxis.value);
   return 1;
 }
+
+/* Vibration, for controllers that have it (macOS 11). One player each for the slow and the fast motor. */
+#import <CoreHaptics/CoreHaptics.h>
+void pk_pad_rumble(double low, double high) {
+  static CHHapticEngine *engine[2]; static id<CHHapticPatternPlayer> player[2]; static __weak GCController *owner; static double was[2];
+  static dispatch_queue_t q; if (!q) q = dispatch_queue_create("rumble", DISPATCH_QUEUE_SERIAL);
+  if (low == was[0] && high == was[1]) return; was[0] = low; was[1] = high;
+  dispatch_async(q, ^{ @autoreleasepool {
+    GCController *c = nil; for (GCController *x in [GCController controllers]) if (x.extendedGamepad) { c = x; break; }
+    if (c != owner) { owner = c; for (int i = 0; i < 2; i++) { player[i] = nil; engine[i] = c.haptics ? [c.haptics createEngineWithLocality:i ? GCHapticsLocalityRightHandle : GCHapticsLocalityLeftHandle] : nil; } }
+    for (int i = 0; i < 2; i++) {
+      double v = i ? high : low; NSError *e = nil; if (!engine[i]) continue;
+      if (player[i]) { [player[i] stopAtTime:0 error:&e]; player[i] = nil; }
+      if (v <= 0 || ![engine[i] startAndReturnError:&e]) continue;
+      CHHapticEvent *ev = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous parameters:@[[[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:(float)v],
+        [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:i ? 0.8f : 0.2f]] relativeTime:0 duration:30];
+      CHHapticPattern *p = [[CHHapticPattern alloc] initWithEvents:@[ev] parameters:@[] error:&e]; if (p) player[i] = [engine[i] createPlayerWithPattern:p error:&e];
+      [player[i] startAtTime:0 error:&e];
+    }
+  } });
+}
+
+/* The controller's style, in the program's menu. */
+@interface PkPadMenu : NSObject <NSMenuItemValidation> @end
+@implementation PkPadMenu
+- (void)choose:(NSMenuItem *)i { pk_pad_choose((int)i.tag); }
+- (BOOL)validateMenuItem:(NSMenuItem *)i { i.state = i.tag == pk_pad_style() ? NSControlStateValueOn : NSControlStateValueOff; return YES; }
+@end
+static void pad_menu_items(void *app_menu) {
+  static PkPadMenu *me; me = [PkPadMenu new]; NSMenu *all = (__bridge NSMenu *)app_menu, *m = [[NSMenu alloc] initWithTitle:pk_say("Controller Buttons", "Boutons de la manette", "Botões do controle")];
+  NSString *t[3] = {pk_say("Automatic", "Automatique", "Automático"), @"Nintendo", @"Xbox"};
+  for (int i = 0; i < 3; i++) { NSMenuItem *x = [m addItemWithTitle:t[i] action:@selector(choose:) keyEquivalent:@""]; x.target = me; x.tag = i; }
+  [all addItem:NSMenuItem.separatorItem]; [all addItemWithTitle:m.title action:0 keyEquivalent:@""].submenu = m;
+}
+static void __attribute__((constructor)) pad_menu_known(void) { pk_more_menu = pad_menu_items; }

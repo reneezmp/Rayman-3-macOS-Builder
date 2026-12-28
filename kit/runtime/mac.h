@@ -12,6 +12,7 @@ void pk_sync_extra(const char *name, NSData *(*merge)(NSData *remote, int *new_h
 void pk_sync_extra_changed(void);            /* the file changed here */
 void pk_app_restart(void);                   /* app.m: end the game as with the red button, and open the app again */
 extern const char *pk_language;              /* "en", "fr" or "pt", if the game's own language decides; 0 = the Mac's */
+extern void (*pk_more_menu)(void *app_menu); /* a part that not every game has (the controller) adds its items here; it fills this in before the start */
 void pk_menu_bar(void);                      /* common.m: makes the menus. First thread */
 void pk_app_menu(void *app_menu);            /* app.m: adds its own items to the program's menu */
 #endif

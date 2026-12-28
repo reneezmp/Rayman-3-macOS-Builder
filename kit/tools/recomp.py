@@ -4,6 +4,7 @@ usage: recomp.py <cfg.pkl> <out dir> [--table NAME] [--include PATH] [--hooks FI
 Writes <out dir>/part_NNN.c, funcs.h (prototypes) and table.c (NAME_table, sorted by address).
 --table    prefix of the table (default pk); any other name also prefixes the functions, so two images can share a program
 --include  what funcs.h includes (default cpu.h)
+--sse      the program needs SSE: tell it that the CPU has it
 --hooks    JSON list of {"site":"0x..","target":"0x..","name":"..."}: that call goes to void name(C*) instead
 A function that uses anything unsupported raises No(reason); it becomes a stub that traps with
 WHY_UNTRANSLATED, so every function in the map always has a symbol f_<address> to call.
@@ -11,7 +12,7 @@ WHY_UNTRANSLATED, so every function in the map always has a symbol f_<address> t
 import argparse,collections,json,os,pickle,re,sys
 # set by main() from the pickle and the options
 D={'tables':{},'bad':{}}; I,nxt,FN={},{},{}; CUR=None
-IMPORT_LO=IMPORT_HI=0; RUNTIME_CALLS={}; PREFIX=''
+IMPORT_LO=IMPORT_HI=0; RUNTIME_CALLS={}; OURS={}; PREFIX=''
 R={'eax':0,'ecx':1,'edx':2,'ebx':3,'esp':4,'ebp':5,'esi':6,'edi':7}
 R16={k[1:]:v for k,v in R.items()}; R8={'al':(0,0),'cl':(1,0),'dl':(2,0),'bl':(3,0),'ah':(0,8),'ch':(1,8),'dh':(2,8),'bh':(3,8)}
 BITS={'b':8,'w':16,'l':32}
@@ -65,8 +66,15 @@ PLAIN={'nop':';','wait':';','emms':';',
   'cld':'df=1;','std':'df=-1;','cpuid':'pk_cpuid(c);','rdtsc':'pk_rdtsc(c);','fxam':'FXAM;','pushfl':'r[4]-=4;S32(r[4],PUSHF);','popfl':'POPF(L32(r[4]));r[4]+=4;',
   'xlatb':'{u32 v=L8(r[3]+(r[0]&255u));r[0]=(r[0]&~255u)|v;}','pushal':'{u32 s=r[4];for(int i=0;i<8;i++)S32(s-4-4*i,i==4?s:r[i]);r[4]=s-32;}',
   'popal':'{u32 s=r[4];for(int i=0;i<8;i++)if(i!=4)r[i]=L32(s+28-4*i);r[4]=s+32;}'}
-MMX=set('paddb paddw paddd psubb psubw psubd paddsb paddsw psubsb psubsw paddusw psubusw pmullw pmulhw pmaddwd pcmpgtw pcmpgtd pcmpeqb pcmpeqw pcmpeqd packssdw packsswb packuswb punpcklbw punpckhbw punpcklwd punpckhwd punpckldq punpckhdq pand por pxor pandn psllw pslld psllq psrlw psrld psrlq psraw psrad'.split())
+MMX=set('paddb paddw paddd psubb psubw psubd paddsb paddsw psubsb psubsw paddusw psubusw pmullw pmulhw pmaddwd pcmpgtw pcmpgtd pcmpeqb pcmpeqw pcmpeqd packssdw packsswb packuswb punpcklbw punpckhbw punpcklwd punpckhwd punpckldq punpckhdq pand por pxor pandn psllw pslld psllq psrlw psrld psrlq psraw psrad '
+        'pcmpgtb paddusb psubusb pminub pmaxub pminsw pmaxsw pavgb pavgw pmulhuw paddq psubq pmuludq psadbw'.split())
 def mmx(m,op):            # source first. The mm registers are c->mm[0..7]
+    if m=='pshufw': return '%s=mm_pshufw(%s,%s);'%(mmreg(op[2]),mmsrc(op[1]),get(op[0],8))
+    if m=='pinsrw': return '{u64 v=(u64)(%s)&0xffffu;int k=16*((%s)&3);%s=(%s&~(0xffffull<<k))|v<<k;}'%(get(op[1],32) if op[1][0]=='%' else get(op[1],16),get(op[0],8),mmreg(op[2]),mmreg(op[2]))
+    if m=='pextrw': return put(op[2],32,'(u32)(%s>>16*((%s)&3)&0xffffu)'%(mmreg(op[1]),get(op[0],8)))
+    if m=='pmovmskb': return put(op[1],32,'pk_mask8(%s)'%mmreg(op[0]))
+    if m=='movntq': m='movq'
+    if m=='maskmovq': return '{u64 v=%s,k=%s;for(int i=0;i<8;i++)if(k>>(8*i+7)&1)S8(r[7]+i,(u32)(v>>8*i)&255u);}'%(mmreg(op[1]),mmreg(op[0]))
     if len(op)!=2: raise No(m)
     reg=lambda x: re.match(r'%mm[0-7]$',x); mm=lambda x:'c->mm[%s]'%x[3]
     if m=='movd': return '%s=%s;'%(mm(op[1]),get(op[0],32)) if reg(op[1]) else put(op[1],32,'(u32)'+mm(op[0]))
@@ -75,6 +83,73 @@ def mmx(m,op):            # source first. The mm registers are c->mm[0..7]
     if m=='movq': return '%s=%s;'%(mm(op[1]),s)
     if m not in MMX: raise No(m)
     return '%s=mm_%s(%s,%s);'%(mm(op[1]),m,mm(op[1]),s)
+def mmreg(x):
+    if not re.match(r'%mm[0-7]$',x): raise No('mm '+x)
+    return 'c->mm[%s]'%x[3]
+def mmsrc(x): return mmreg(x) if x[0]=='%' else 'L64(%s)'%ea(x)
+# ---- SSE. The functions are in sse.h: xm_name(destination, source)
+ARITH=('add','sub','mul','div','min','max','sqrt'); CMPS=('eq','lt','le','unord','neq','nlt','nle','ord')
+XSIZE={}        # name -> bytes that the instruction reads
+for n in ARITH+tuple('cmp'+x for x in CMPS):
+    for k,b in (('ps',16),('pd',16),('ss',4),('sd',8)): XSIZE[n+k]=b
+XSIZE.update({'rcpps':16,'rcpss':4,'rsqrtps':16,'rsqrtss':4,'unpcklps':16,'unpckhps':16,'unpcklpd':16,'unpckhpd':16,'cvtss2sd':4,'cvtsd2ss':8,'cvtps2pd':8,
+  'cvtpd2ps':16,'cvtdq2ps':16,'cvtdq2pd':8,'cvttps2dq':16,'cvttpd2dq':16,'shufps':16,'shufpd':16,'pshufd':16,'pshuflw':16,'pshufhw':16})
+MOV16=set('movaps movups movapd movupd movdqa movdqu movntps movntpd movntdq'.split())
+def xreg(x):
+    if not re.match(r'%xmm[0-7]$',x): raise No('xmm '+x)
+    return 'c->xm[%s]'%x[4]
+def isx(x): return x.startswith('%xmm')
+def ismem(x): return x[0] not in '%$' or x.startswith('%fs:')
+def xsrc(x,n):
+    if isx(x): return xreg(x)
+    if not ismem(x): raise No('operand '+x)
+    return {16:'pk_x128(%s)',8:'pk_x64(L64(%s))',4:'pk_x32(L32(%s))'}[n]%ea(x)
+def sse(m,op):
+    s,d=op[-2:] if len(op)>1 else ('',''); two=lambda f,n: '%s=xm_%s(%s,%s);'%(xreg(d),f,xreg(d),xsrc(s,n))
+    if m in MOV16: return '%s=%s;'%(xreg(d),xsrc(s,16)) if isx(d) else 'S128(%s,%s);'%(ea(d),xreg(s))
+    if m in ('movss','movsd'):
+        n=4 if m=='movss' else 8
+        if not isx(d): return 'S32(%s,%s.u[0]);'%(ea(d),xreg(s)) if n==4 else 'S64(%s,%s.q[0]);'%(ea(d),xreg(s))
+        return two('movss' if n==4 else 'movlow',n) if isx(s) else '%s=%s;'%(xreg(d),xsrc(s,n))
+    if m in ('movlps','movlpd','movhps','movhpd'):
+        if isx(d) and isx(s): raise No(m)
+        return two('movhigh' if m[3]=='h' else 'movlow',8) if isx(d) else 'S64(%s,%s.q[%d]);'%(ea(d),xreg(s),m[3]=='h')
+    if m=='movlhps' or m=='punpcklqdq': return two('unpcklpd',16)
+    if m=='punpckhqdq': return two('unpckhpd',16)
+    if m=='movhlps': return two('movhlps',16)
+    if m=='movd': return '%s=pk_x32(%s);'%(xreg(d),get(s,32)) if isx(d) else put(d,32,xreg(s)+'.u[0]')
+    if m=='movq': return ('%s=pk_x64(%s.q[0]);'%(xreg(d),xreg(s)) if isx(s) else '%s=%s;'%(xreg(d),xsrc(s,8))) if isx(d) else 'S64(%s,%s.q[0]);'%(ea(d),xreg(s))
+    if m=='movq2dq': return '%s=pk_x64(%s);'%(xreg(d),mmreg(s))
+    if m=='movdq2q': return '%s=%s.q[0];'%(mmreg(d),xreg(s))
+    if m in ('movmskps','movmskpd'): return put(d,32,'pk_%s(%s)'%(m,xreg(s)))
+    if m=='pmovmskb': return put(d,32,'pk_mask8({0}.q[0])|pk_mask8({0}.q[1])<<8'.format(xreg(s)))
+    if m in ('comiss','ucomiss'): return 'XCOMI(%s.f[0],%s.f[0])'%(xreg(d),xsrc(s,4))
+    if m in ('comisd','ucomisd'): return 'XCOMI(%s.d[0],%s.d[0])'%(xreg(d),xsrc(s,8))
+    if m in ('andps','andpd','andnps','andnpd','orps','orpd','xorps','xorpd'): return two(m[:-2],16)
+    if m in ('pand','pandn','por','pxor'): return two(m[1:],16)
+    k=re.match(r'cvtsi2s([sd])l?$',m)
+    if k: return '%s=xm_cvtsi2s%s(%s,pk_x32(%s));'%(xreg(d),k[1],xreg(d),get(s,32))
+    k=re.match(r'cvt(t?)s([sd])2sil?$',m)
+    if k: return put(d,32,'(u32)pk_cvt%s(%s%s.%s[0])'%(k[1],'' if k[1] else 'c->mxcsr,',xsrc(s,4 if k[2]=='s' else 8),'f' if k[2]=='s' else 'd'))
+    if m in ('cvtps2dq','cvtpd2dq'): return '%s=xm_%s(%s,c->mxcsr);'%(xreg(d),m,xsrc(s,16))
+    if m=='cvtpi2ps': return '%s=xm_cvtpi2ps(%s,pk_x64(%s));'%(xreg(d),xreg(d),mmsrc(s))
+    if m in ('cvtps2pi','cvttps2pi'):
+        f='pk_cvt(c->mxcsr,v.f[%d])' if m=='cvtps2pi' else 'pk_cvtt(v.f[%d])'
+        return '{XM v=%s;%s=(u64)(u32)%s|(u64)(u32)%s<<32;}'%(xsrc(s,8),mmreg(d),f%0,f%1)
+    if m in ('shufps','shufpd','pshufd','pshuflw','pshufhw'): return '%s=xm_%s(%s,%s,%s);'%(xreg(d),m,xreg(d),xsrc(s,16),get(op[0],8))
+    if m=='pinsrw': return '%s=xm_pinsrw(%s,pk_x32(%s),%s);'%(xreg(d),xreg(d),get(s,32) if s[0]=='%' else get(s,16),get(op[0],8))
+    if m=='pextrw': return put(d,32,'(u32)%s.W[(%s)&7]'%(xreg(s),get(op[0],8)))
+    if m in ('pslldq','psrldq'): return '%s=xm_%s(%s,%s);'%(xreg(d),m,xreg(d),get(s,8))
+    if m in XSIZE: return two(m,XSIZE[m])
+    if m in MMX:                         # the MMX instructions on 16 bytes: twice their work on 8
+        a=xreg(d); k='u64 n=%s,'%get(s,8) if s[0]=='$' else 'XM b=%s;u64 '%xsrc(s,16)
+        if s[0]=='$' or m[:4] in ('psll','psrl','psra'): x='mm_{0}({1}.q[0],n)','mm_{0}({1}.q[1],n)'; k+='' if s[0]=='$' else 'n=b.q[0],'
+        elif m.startswith('pack'): x='mm_{0}({1}.q[0],{1}.q[1])','mm_{0}(b.q[0],b.q[1])'
+        elif m.startswith('punpckl'): x='mm_{0}({1}.q[0],b.q[0])','mm_%s({1}.q[0],b.q[0])'%m.replace('ckl','ckh')
+        elif m.startswith('punpckh'): x='mm_%s({1}.q[1],b.q[1])'%m.replace('ckh','ckl'),'mm_{0}({1}.q[1],b.q[1])'
+        else: x='mm_{0}({1}.q[0],b.q[0])','mm_{0}({1}.q[1],b.q[1])'
+        return ('{'+k+'x='+x[0].format(m,a)+',y='+x[1].format(m,a)+';').replace(',x=',',x=')+'%s.q[0]=x;%s.q[1]=y;}'%(a,a)
+    raise No(m)
 SIZEREG={8:'%al',16:'%ax',32:'%eax'}
 def str_op(k,b,rp,repne):
     n=b//8; reg=SIZEREG[b]
@@ -93,7 +168,21 @@ def ins(a,m,o,labels):
     o=re.sub(r'%[cdes]s:(?!\(%[es]?[sd]i\))','',o)   # these segments are flat
     op=split(o); t=re.match(r'0x([0-9a-f]+)$',o)
     if m in PLAIN: return PLAIN[m]
-    if '%mm' in o and '%xmm' not in o: return mmx(m,op)
+    if '%xmm' in o or re.match(r'cvtt?(s[sd]2si|ps2pi)',m): return sse(m,op)     # the conversions may read memory and write a normal register
+    if '%mm' in o: return mmx(m,op)
+    if m=='movntil': m='movl'
+    if m.startswith('nop') or m.startswith('prefetch') or m in ('sfence','lfence','mfence'): return ';'
+    if m=='ldmxcsr': return 'c->mxcsr=%s;'%get(o,32)
+    if m=='stmxcsr': return put(o,32,'c->mxcsr')
+    k=re.match(r'(cmpxchg|xadd)([bwl])$',m)
+    if k:
+        b=BITS[k[2]]; A=ea(op[1]) if ismem(op[1]) else ''; x='L%d(t)'%b if A else get(op[1],b); w=lambda v: 'S%d(t,%s);'%(b,v) if A else put(op[1],b,v)
+        pre='{u32 t=%s,'%(A or '0'); q=get(op[0],b)
+        if k[1]=='xadd': return pre+'x=%s,y=%s,v;ADDF(x,y,0u,v,%d)%s%s}'%(x,q,b,put(op[0],b,'x'),w('v'))
+        return pre+'x=%s,y=%s,v;SUBF(%s,x,0u,v,%d)if(zf){%s}else{%s}}'%(x,q,get(SIZEREG[b],b),b,w('y'),put(SIZEREG[b],b,'x'))
+    if m=='cmpxchg8b': return '{u32 t=%s;u64 x=L64(t);zf=x==((u64)r[2]<<32|r[0]);if(zf)S64(t,(u64)r[1]<<32|r[3]);else{r[0]=(u32)x;r[2]=(u32)(x>>32);}}'%ea(o)
+    k=re.match(r'fisttp(s|ll?)$',m)
+    if k: return '{double x=ST(0);S%s(%s,(u%s)pk_cvtt%s(x));POP;}'%(('32',ea(o),'32','') if k[1]=='l' else ('16',ea(o),'32','16') if k[1]=='s' else ('64',ea(o),'64','64'))
     if m in('jmp','jmpl'):
         if t:
             b=int(t[1],16); return '{%s(c);goto END;}'%fname(b) if tail(b) else 'goto L_%x;'%b
@@ -235,6 +324,9 @@ def ins(a,m,o,labels):
     if k: return ('SF32(%s,pk_f32(c,ST(0)));%s' if k[2]=='s' else 'SF64(%s,ST(0));%s')%(ea(op[0]),'POP;' if k[1] else '')
     if m in('fildl','fildll','filds'): return 'PUSH((double)%s);'%{'fildl':'(i32)L32(%s)','fildll':'(i64)L64(%s)','filds':'(i16)L16(%s)'}[m]%ea(op[0])
     if m in('fistpl','fistl'): return 'S32(%s,(u32)TOI32(ST(0)));%s'%(ea(op[0]),'POP;' if 'p' in m else '')
+    if m in('fistps','fists'): return 'S16(%s,(u32)toi16(c,ST(0)));%s'%(ea(op[0]),'POP;' if 'p' in m else '')
+    if m=='fnstenv': return 'pk_fnstenv(c,%s,FSW);'%ea(op[0])
+    if m=='fldenv': return '{u32 a=%s,w=L16(a+4);c->cw=L16(a);c0=w>>8&1;c1=w>>9&1;c2=w>>10&1;c3=w>>14&1;}'%ea(op[0])
     if m=='fistpll': return 'S64(%s,(u64)TOI64(ST(0)));POP;'%ea(op[0])
     if m=='fcompp': return 'FCMP(ST(0),ST(1));POP;POP;'
     if m=='fucompp': return 'FCMP(ST(0),ST(1));POP;POP;'
@@ -257,12 +349,20 @@ def ins(a,m,o,labels):
         return 'ST(%d)=pk_fp(c,%s);%s'%(d,ex[f].format('ST(%d)'%d,'ST(%d)'%s),'POP;' if k[2]=='p' else '')
     if m=='fprem': return '{int q=pk_quo(ST(0),ST(1));c0=q>>2;c3=(q>>1)&1;c2=0;ST(0)=fmod(ST(0),ST(1));}'
     raise No(m)
+USED={}
+def ours(a,t):
+    if a not in OURS: return t
+    k,name=OURS[a]; new,n=re.subn(r'F(32|64)\(\(u32\)\(0x%xu\)\)'%k,name+'()',t); USED[name]='double'
+    if not n: new,n=re.subn(r'\b0x%xu'%k,name+'()',t); USED[name]='u32'
+    if n!=1: sys.exit('hook at %x: the number %x is there %d times'%(a,k,n))
+    return new
 def fname(a): return '%sf_%x'%(PREFIX,a)
 def slot(o):
     k=re.match(r'\*0x([0-9a-f]+)$',o); k=int(k[1],16) if k else 0
     return k if IMPORT_LO<=k<IMPORT_HI else 0
 def tail(b): return FN.get(b)=='call' and b!=CUR
 def cases(a): return sorted({x for x in D['tables'][a] if x not in D['bad']})
+def gap(a): return 'pk_trap(WHY_UNTRANSLATED,0x%xu);'%D['gaps'][a] if a in D.get('gaps',()) else ''   # unknown bytes follow: stop there
 def func(f):
     global CUR; CUR=f
     seen=set();todo=[f];lab=set()
@@ -289,10 +389,10 @@ def func(f):
             a=nxt.get(a,0)
         if len(seen)>60000: raise No('big')
     out=[];S=sorted(seen)
-    out.append('void %s(C*c){ u32*r=c->r; int cf=0,zf=0,sf=0,of=0,pf=0,c0=0,c1=0,c2=0,c3=0,df=1; goto L_%x;'%(fname(f),f)); lab.add(f)
+    out.append('void %s(C*restrict c){ int cf=0,zf=0,sf=0,of=0,pf=0,c0=0,c1=0,c2=0,c3=0,df=1; goto L_%x;'%(fname(f),f)); lab.add(f)
     for i,a in enumerate(S):
         if a in lab: out.append('L_%x: BUDGET;'%a)
-        m,o=I[a];out.append(' '+ins(a,m,o,lab))
+        m,o=I[a];out.append(' '+ours(a,ins(a,m,o,lab))+gap(a))
         n=nxt.get(a)
         if m not in('jmp','jmpl','retl','int3') and (i+1>=len(S) or S[i+1]!=n): out.append(' goto L_%x;'%n);lab.add(n)
     # second pass so every late label exists
@@ -304,19 +404,38 @@ def func(f):
         txt=[out[0]]
         for i,a in enumerate(S):
             if a in lab: txt.append('L_%x: BUDGET;'%a)
-            m,o=I[a];txt.append(' '+ins(a,m,o,lab));n=nxt.get(a)
+            m,o=I[a];txt.append(' '+ours(a,ins(a,m,o,lab))+gap(a));n=nxt.get(a)
             if m not in('jmp','jmpl','retl','int3') and (i+1>=len(S) or S[i+1]!=n): txt.append(' goto L_%x;'%n)
     txt.append('END:(void)cf;(void)zf;(void)sf;(void)of;(void)pf;(void)c0;(void)c1;(void)df;(void)c2;(void)c3;return;}')
-    return '\n'.join(txt),len(S)
+    return own_registers('\n'.join(txt)),len(S)
+# A function keeps the registers that it uses in variables of its own, which the compiler can hold in the Mac's registers. They go back into C (PUT) before every
+# call and at the end, and come from there (GET) at the start and after a call.
+CALL=re.compile(r'((?:pk_call|pk_import|pk_cpuid|pk_rdtsc|NAMES)\(c(?:,[^;]*)?\);)(goto END;)?')
+WRITE=re.compile(r'\b(r|xr)\[(\d)\](?:\.\w+(?:\[\d\])?)?\s*(?:[-+*/|&^]|<<|>>)?=(?!=)')
+def own_registers(t):
+    t=t.replace('c->xm[','xr['); names='|'.join([r'\w*f_[0-9a-f]+']+[re.escape(n) for n in RUNTIME_CALLS.values()]); calls=re.compile(CALL.pattern.replace('NAMES',names))
+    used={k:sorted(set(re.findall(r'\b%s\[(\d)\]'%k,t))) for k in ('r','xr')}; wrote={k:sorted({n for a,n in WRITE.findall(t) if a==k}) for k in ('r','xr')}
+    for m in re.finditer(r'(.)\b(r|xr)\[(\d)\]',t):
+        if m[1]=='&' and m.start()>0 and t[m.start()-1] in '(,=': raise SystemExit('the address of a register: '+t[m.start()-40:m.end()+20])
+    get='GET%s'%''.join(' %s[%s]=c->%s[%s];'%(k,n,f,n) for k,f in (('r','r'),('xr','xm')) for n in used[k])
+    put='PUT%s'%''.join(' c->%s[%s]=%s[%s];'%(f,n,k,n) for k,f in (('r','r'),('xr','xm')) for n in wrote[k])
+    t=calls.sub(lambda m: '%s %s %s'%(put,m[1],'goto FIN;' if m[2] else get),t)
+    head,rest=t.split('goto L_',1); assert head.count('{')==1
+    t=head+('u32 r[8]; ' if used['r'] else '')+('XM xr[8]; ' if used['xr'] else '')+get+' goto L_'+rest
+    return t.replace('\nEND:','\nEND: '+put+'\nFIN:')
 def main():
-    global D,I,nxt,FN,IMPORT_LO,IMPORT_HI,RUNTIME_CALLS,PREFIX
+    global D,I,nxt,FN,IMPORT_LO,IMPORT_HI,RUNTIME_CALLS,OURS,PREFIX
     ap=argparse.ArgumentParser(description='Translate decoded x86 code to C.'); ap.add_argument('pkl'); ap.add_argument('outdir')
-    ap.add_argument('--table',default='pk'); ap.add_argument('--include',default='cpu.h'); ap.add_argument('--hooks')
+    ap.add_argument('--table',default='pk'); ap.add_argument('--include',default='cpu.h'); ap.add_argument('--hooks'); ap.add_argument('--sse',action='store_true'); ap.add_argument('--moving',action='store_true',help='a module of modules.py: it may lie anywhere')
     A=ap.parse_args()
     D=pickle.load(open(A.pkl,'rb')); I,nxt,FN=D['ins'],D['nxt'],D['funcs']; IMPORT_LO,IMPORT_HI=D['import_lo'],D['import_hi']
-    if A.hooks: RUNTIME_CALLS={(int(h['site'],16),int(h['target'],16)):h['name'] for h in json.load(open(A.hooks))}
+    # hooks.json: {"site", "target", "name"}: this call goes to our own function. {"site", "constant", "name"}: here our function's value takes the
+    # place of a number: of a float in the game's memory (double name(void)) or of one in the instruction (u32 name(void))
+    if A.hooks:
+        H=json.load(open(A.hooks)); RUNTIME_CALLS={(int(h['site'],16),int(h['target'],16)):h['name'] for h in H if 'target' in h}
+        OURS={int(h['site'],16):(int(h['constant'],16),h['name']) for h in H if 'constant' in h}
     PREFIX='' if A.table=='pk' else A.table+'_'
-    KIND={'entry':0,'call':1,'table':2,'imm':3}; PART=1500   # lines of C per file, roughly
+    KIND={'entry':0,'call':1,'table':2,'imm':3}; PART=1<<30 if A.moving else 1500   # lines of C per file, roughly
     why=collections.Counter();n_ok=n_ins=0;parts=[[]];size=0;table=[]
     for f in sorted(FN):
         stub=0
@@ -326,14 +445,19 @@ def main():
             t='void %s(C*c){(void)c;pk_trap(WHY_UNTRANSLATED,0x%xu);}'%(fname(f),f);stub=1
         if size>PART: parts.append([]);size=0
         parts[-1].append(t);size+=t.count('\n');table.append('{0x%xu,%s,%d,%d}'%(f,fname(f),KIND[FN[f]],stub))
+    if A.moving:     # MB: where the module lies now. A jump table holds places too; its cases are the pretended ones
+        away=lambda t: re.sub(r'\b0x(7a[0-7][0-9a-f]{5})u',lambda k:'(MB+0x%xu)'%(int(k[1],16)-0x7a000000),t)
+        still=lambda t: re.sub(r'case \(MB\+0x([0-9a-f]+)u\):goto (L_[0-9a-f]+);',r'case 0x\1u:goto \2;',t)
+        parts=[[re.sub(r'switch\((L32\(.*?\))\)\{(case|default)',r'switch(\1-MB){\2',still(away(t))) for t in p] for p in parts]
+        table=[re.sub(r'^\{0x(7a[0-7][0-9a-f]{5})u',lambda k:'{0x%xu'%(int(k[1],16)-0x7a000000),t) for t in table]
     out=A.outdir;os.makedirs(out,exist_ok=True)
     def write(name,text):     # only touch files that changed, so the build can skip the rest
         p=os.path.join(out,name)
         if not os.path.exists(p) or open(p).read()!=text: open(p,'w').write(text)
     for old in os.listdir(out):
         if old.startswith('part_') and old.endswith('.c') and int(old[5:-2])>=len(parts): os.remove(os.path.join(out,old))
-    write('funcs.h',('#define PK_MMX 1\n' if D.get('mmx') else '') +'#include "%s"\n'%A.include+''.join('void %s(C*);\n'%n for n in sorted(set(RUNTIME_CALLS.values())))+''.join('void %s(C*);\n'%fname(f) for f in sorted(FN)))
+    write('funcs.h',('#define PK_SSE 1\n' if A.sse else '#define PK_MMX 1\n' if D.get('mmx') else '') +'#include "%s"\n'%A.include+''.join('void %s(C*);\n'%n for n in sorted(set(RUNTIME_CALLS.values())))+''.join('%s %s(void);\n'%(t,n) for n,t in sorted(USED.items()))+''.join('void %s(C*);\n'%fname(f) for f in sorted(FN))+('extern u32 %s_base;\n#define MB %s_base\n'%(A.table,A.table) if A.moving else ''))
     for i,p in enumerate(parts): write('part_%03d.c'%i,'#include "funcs.h"\n'+'\n'.join(p)+'\n')
-    write('table.c','#include "funcs.h"\nconst PkEntry %s_table[]={\n'%A.table+',\n'.join(table)+'};\nconst int %s_table_n=%d;\n'%(A.table,len(table)))
+    write('table.c','#include "funcs.h"\nconst PkEntry %s_table[]={\n'%A.table+',\n'.join(table)+'};\nconst int %s_table_n=%d;\n'%(A.table,len(table))+('u32 %s_base;\n'%A.table if A.moving else ''))
     print('functions %d: translated %d (%d instructions), stubs %d'%(len(table),n_ok,n_ins,len(table)-n_ok)); print('stub reasons:',', '.join('%s %d'%x for x in why.most_common(25)))
 if __name__=='__main__': main()

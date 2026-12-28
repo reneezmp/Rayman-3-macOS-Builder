@@ -43,11 +43,13 @@ Quand l’app vous convient, **Vider le dossier de travail** libère l’espace.
 - Pour reprendre des sauvegardes de la version Windows, choisissez **Importer des sauvegardes…** dans le menu Rayman 3.
 - Merci de ne pas partager l’app que vous créez : elle contient le jeu.
 
-## Nouveautés (23 décembre 2026)
-- Plus de lignes de couleur au bord des bandes noires, ni de couleur à côté des menus
-- Une sauvegarde importée dont le nom existe déjà est gardée à côté de l’ancienne, sous un nouveau nom (« ANNA2 »)
-- Les menus de l’app et les trophées parlent aussi portugais du Brésil
-- À l’intérieur, l’app utilise maintenant les mêmes éléments communs que notre [builder de Pharaoh](https://github.com/reneezmp/Pharaoh-macOS-Builder)
+## Nouveautés (28 décembre 2026)
+- Sur les Mac Intel plus anciens, le jeu ne s’arrête plus à la fin d’un des niveaux de la tour. Si c’était le cas chez vous, pensez à mettre à jour.
+- « Game over » assombrit maintenant toute la largeur de l’image en écran large
+- Un menu pour les boutons de la manette : automatique, Nintendo ou Xbox. Il décide quel bouton valide et lequel revient en arrière dans les menus du jeu.
+
+Avant, le 23 décembre : plus de lignes de couleur au bord des bandes noires ni des menus, des sauvegardes importées qui gardent les deux
+copies, des menus et des trophées en portugais du Brésil, et les mêmes éléments communs que notre [builder de Pharaoh](https://github.com/reneezmp/Pharaoh-macOS-Builder).
 
 ## Ce qui a été testé
 
@@ -56,7 +58,7 @@ Quand l’app vous convient, **Vider le dossier de travail** libère l’espace.
 | MacBook Air, M4 | 27 | fonctionne |
 | MacBook 12 pouces, 2017, Intel Core m3 | 14 (avec OpenCore Legacy Patcher) | fonctionne |
 
-Le résultat du MacBook date de la première version. La nouvelle a été jouée sur le MacBook Air ; sa partie Intel y a aussi passé nos vérifications automatiques.
+La nouvelle version a été jouée sur les deux.
 
 macOS 11, 12 et 13 devraient convenir, mais personne ne les a encore essayés. Personne n’a encore joué à cette version du début à la fin non plus.
 Si vous faites l’un ou l’autre, dites-le dans une « issue », même si tout s’est bien passé.

@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <pwd.h>
 #include <mach-o/dyld.h>
+#include <execinfo.h>
 #include "win.h"
 #include "com.h"
 #include "game.h"
@@ -35,8 +36,8 @@ char pk_owner_dir[4096];
 _Thread_local u32 pk_last_error;
 
 #define TOKEN_BASE PK_TOKENS
-#define MAX_TOKENS 1024
-#define MAX_APIS 512
+#define MAX_TOKENS 2048
+#define MAX_APIS 1024
 typedef struct { u32 value; char *dll, *name; WinApi *api; ComKind *com; int method; } Token;
 static Token tokens[MAX_TOKENS]; static int ntokens;
 static WinApi apis[MAX_APIS]; static int napis;
@@ -107,7 +108,23 @@ static const char *whyname(int w) {
   static const char *n[] = {"", "division", "wild pointer", "code write", "too many writes", "x87 stack", "long loop", "Windows call", "untranslated", "thread block", "crooked stack after a call that should return to"};
   return w > 0 && w < WHY_N ? n[w] : "trap";
 }
-static int lookup_code(u32 a) { for (int i = 0; i < nimages; i++) if (a >= images[i].lo && a < images[i].hi) return 1; return 0; }
+/* Modules that the game loaded from its data and that are in use, as far as we know: one goes when another comes to its place. */
+typedef struct { u32 at, size, lo, hi; const PkModule *m; u16 *index; } Loaded;
+static Loaded *loaded; static int nloaded, room_loaded;
+void pk_module(u32 at) {
+  u32 pe = at + L32(at + 60), n = L16(pe + 6), o = pe + 24 + L16(pe + 20), size = 0; if (L16(at) != 0x5a4d || (L32(pe) & 0xffff) != 0x4550) pk_die("a module has no header");
+  for (u32 i = 0; i < n; i++) { u32 e = L32(o + 40 * i + 16) + L32(o + 40 * i + 20); if (e > size) size = e; }
+  unsigned long long id = 0xcbf29ce484222325ull; for (u32 i = 0; i + 4 <= size; i += 4) id = (id ^ L32(at + i)) * 0x100000001b3ull;
+  const PkModule *m = pk_game.loaded; while (m && m->table && m->id != id) m++;
+  if (!m || !m->table) pk_die("the game loaded a module that was not translated: %016llx, %u bytes", id, size);
+  int j = 0; for (int i = 0; i < nloaded; i++) if (loaded[i].m == m || (loaded[i].at < at + size && at < loaded[i].at + loaded[i].size)) free(loaded[i].index); else loaded[j++] = loaded[i];
+  nloaded = j; if (nloaded == room_loaded) { room_loaded = room_loaded ? 2 * room_loaded : 32; loaded = realloc(loaded, (size_t)room_loaded * sizeof *loaded); if (!loaded) pk_die("out of memory"); }
+  u32 lo = at + m->table[0].addr, hi = at + m->table[*m->n - 1].addr + 1; Loaded *l = &loaded[nloaded++]; *l = (Loaded){at, size, lo, hi, m, calloc(hi - lo, 2)}; if (!l->index) pk_die("out of memory");
+  for (int i = 0; i < *m->n; i++) l->index[at + m->table[i].addr - lo] = (u16)(i + 1);
+  *m->base = at;
+}
+static const Loaded *module_of(u32 a) { for (int i = 0; i < nloaded; i++) if (a >= loaded[i].lo && a < loaded[i].hi) return &loaded[i]; return 0; }
+static int lookup_code(u32 a) { if (module_of(a)) return 1; for (int i = 0; i < nimages; i++) if (a >= images[i].lo && a < images[i].hi) return 1; return 0; }
 static void out(const char *s) { (void)!write(2, s, strlen(s)); }
 /* ---- stop reports ---- */
 static int stop_windowed;
@@ -227,6 +244,7 @@ _Noreturn void pk_stop_message(const char *fmt, ...) {
 }
 _Noreturn void pk_trap(int why, u32 addr) {
   char b[512]; snprintf(b, sizeof b, "STOP (%s) at guest 0x%08x, thread T%d\n", whyname(why), addr, cur_tid); out(b);
+  { const char *d = getenv("PK_DUMP"); FILE *f = d && M ? fopen(d, "wb") : 0; if (f) { u32 lo = (addr & ~0xffffu) - 0x80000, n = 0x100000; if (addr > 0x100000) for (u32 i = 0; i < n; i += 4096) { static char z[4096]; int p[2]; if (!pipe(p)) { if (write(p[1], M + lo + i, 4096) == 4096) fwrite(M + lo + i, 1, 4096, f); else fwrite(z, 1, 4096, f); close(p[0]); close(p[1]); } } fclose(f); fprintf(stderr, "memory from %08x in %s\n", lo, d); } }      /* what lies around the place, for study */
   char m[512]; snprintf(m, sizeof m, "trap: %s at guest 0x%08x", whyname(why), addr);
   if (stop_writing) _exit(3); stop_writing = 1; stop_prepare(m); stop_finish();
 }
@@ -239,6 +257,7 @@ static void on_signal(int sig, siginfo_t *si, void *u) {
     if (M && a >= (u64)(uintptr_t)M && a < (u64)(uintptr_t)M + 0x100010000ull) snprintf(m, sizeof m, "%s at guest 0x%08x", n, (u32)(a - (u64)(uintptr_t)M));
     else snprintf(m, sizeof m, "%s at host 0x%016llx", n, (unsigned long long)a);
   }
+  if (getenv("PK_TRACE")) { out(m); out("\n"); void *at[40]; backtrace_symbols_fd(at, backtrace(at, 40), 2); }      /* where in our own code */
   stop_signal(m);
 }
 static void catch_faults(void) {
@@ -248,6 +267,7 @@ static void catch_faults(void) {
 
 static PkFn lookup_addr(u32 a) {
   for (int i = 0; i < nimages; i++) if (a >= images[i].lo && a < images[i].hi) { u16 k = images[i].index[a - images[i].lo]; return k ? images[i].table[k - 1].fn : 0; }
+  const Loaded *l = module_of(a); if (l) { u16 k = l->index[a - l->lo]; return k ? l->m->table[k - 1].fn : 0; }
   return 0;
 }
 void pk_call(C *c, u32 target) {
@@ -376,7 +396,9 @@ static void load_image(Image *m, const char *path, const PkEntry *table, int n) 
   memcpy(M + image_base, pe, hdr > (u32)len ? (u32)len : hdr);
   for (u32 i = 0; i < nsec; i++) {
     u32 s = sec + 40 * i, vs = P32(s + 8), va = P32(s + 12), rs = P32(s + 16), rp = P32(s + 20);
-    if (!memcmp(pe + s, ".text", 6)) { lo = image_base + va; hi = lo + vs; }
+    if (!memcmp(pe + s, ".text", 6) || (m != images && P32(s + 36) & 0x20)) {       /* as in decode.py: a library's code may lie in several sections */
+      if (!lo || image_base + va < lo) lo = image_base + va; if (image_base + va + vs > hi) hi = image_base + va + vs;
+    }
     if (rs > vs) rs = vs;
     if (rs && ((u64)rp + rs > (u64)len || (u64)va + rs > size)) pk_die("section %u of %s is cut off", i, path);
     memcpy(M + image_base + va, pe + rp, rs);
@@ -427,7 +449,7 @@ int main(int ac, char **av) {
   char file[4096 + 256];
   for (const PkLibrary *l = pk_game.libs; l && l->file; l++) {
     if (nimages > MAX_LIBS) pk_die("too many libraries");
-    images[nimages].file = l->file; snprintf(file, sizeof file, "%s/%s", pk_game_dir, l->file);
+    const char *cut = strrchr(l->file, '/'); images[nimages].file = cut ? cut + 1 : l->file; snprintf(file, sizeof file, "%s/%s", pk_game_dir, l->file);
     load_image(&images[nimages], file, l->table, *l->n); nimages++;
   }
   images[0].file = pk_game.exe; snprintf(file, sizeof file, "%s/%s", pk_game_dir, pk_game.exe); load_image(&images[0], file, pk_table, pk_table_n);

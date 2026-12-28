@@ -73,6 +73,7 @@ static H *find_block(u32 want) {
 }
 static u32 mem_alloc(u32 n, u32 zero, u32 heap) {
   heap_init();
+  if (n > 0xfffffff0u) return 0;                                   /* rounding up would make it tiny */
   u32 want = (n + 15u) & ~15u; if (want < 16) want = 16;
   H *h = find_block(want); if (!h) return 0;
   bin_remove(h);
@@ -205,7 +206,7 @@ API(kernel32, VirtualAlloc, 4) {
   u32 addr = A(0), size = A(1), type = A(2); (void)A(3);
   if (!size) { pk_last_error = 87; return 0; }
   u32 rs = (size + 0xffffu) & ~0xffffu;
-  if ((type & 0x2000u) || !(type & 0x1000u)) {
+  if ((type & 0x2000u) || !(type & 0x1000u) || !addr) {
     u32 base = addr ? addr & ~0xffffu : vreg_alloc(rs);
     if (!base || base < PK_VIRT || base + rs > PK_VIRT_END || vreg_used(base, rs)) { pk_last_error = 487; return 0; }
     int slot = -1; for (int i = 0; i < MAX_VREG; i++) if (!vregs[i].used) { slot = i; break; }
@@ -292,6 +293,29 @@ API(kernel32, SetUnhandledExceptionFilter, 1) {
 }
 API(kernel32, IsProcessorFeaturePresent, 1) { (void)A(0); return 0; }
 API(kernel32, SetProcessAffinityMask, 2) { (void)A(0); return A(1) ? 1 : 0; }
+API(kernel32, SetThreadAffinityMask, 2) { return A(1) ? 1 : 0; }
+API(kernel32, SetPriorityClass, 2) { return 1; }
+API(kernel32, GetSystemInfo, 1) {
+  static const u32 v[9] = {0, 4096, 0x10000, 0x7ffeffff, 1, 1, 586, 0x10000, 0x0b010006};      /* one processor, of the Pentium III's family as in cpuid */
+  for (int i = 0; i < 9; i++) S32(A(0) + 4 * (u32)i, v[i]);
+  return 0;
+}
+/* All of the guest's memory can be read, written and run. */
+API(kernel32, VirtualProtect, 4) { if (A(3)) S32(A(3), 0x40); return 1; }
+API(kernel32, VirtualLock, 2) { return 1; }
+API(kernel32, VirtualQuery, 3) {
+  u32 a = A(0) & ~0xfffu, p = A(1), base = a & ~0xffffu, size = 0x10000, state = 0x10000;
+  for (int i = 0; i < MAX_VREG; i++) if (vregs[i].used && a >= vregs[i].base && a < vregs[i].base + vregs[i].size) { base = vregs[i].base; size = vregs[i].size; state = 0x1000; }
+  if (a < PK_HEAP_END && a >= 0x10000u) state = 0x1000;
+  S32(p, a); S32(p + 4, base); S32(p + 8, 4); S32(p + 12, base + size - a); S32(p + 16, state); S32(p + 20, state == 0x1000 ? 0x40 : 1); S32(p + 24, 0x20000); return 28;
+}
+API(kernel32, LocalAlloc, 2) { return mem_alloc(A(1), A(0) & 0x40u, 0); }
+API(kernel32, LocalFree, 1) { return mem_free(A(0)) ? 0 : A(0); }
+API(kernel32, GetLocaleInfoA, 4) {         /* the language, for games that ask: English, USA */
+  const char *s = A(1) == 0x1004 ? "1252" : A(1) == 0x03 || A(1) == 0x1001 ? "ENU" : A(1) == 1 ? "0409" : A(1) == 0x59 ? "en" : A(1) == 0x5a ? "US" : A(1) == 0x0e ? "." : 0;
+  if (!s) pk_die("GetLocaleInfo %x is not written yet", A(1));
+  u32 n = (u32)strlen(s) + 1; if (!A(3)) return n; if (A(3) < n) { pk_last_error = 122; return 0; } memcpy(M + A(2), s, n); return n;
+}
 API(kernel32, OutputDebugStringA, 1) { (void)A(0); return 0; }
 
 static u32 cmdline;
@@ -402,8 +426,34 @@ API(kernel32, GetCPInfo, 2) {
   S32(p, 1); S8(p + 4, '?'); S8(p + 5, 0); for (int i = 6; i < 18; i++) S8(p + i, 0);
   return 1;
 }
+static const u8 utf8_first[5] = {0, 0, 0xc0, 0xe0, 0xf0};
+/* UTF-8 at src (n bytes) to UTF-16 at dst, if there is one. Gives the number of units; what is not UTF-8 becomes U+FFFD. */
+u32 pk_utf8_wide(u32 src, u32 n, u32 dst, u32 room) {
+  u32 out = 0;
+  for (u32 i = 0; i < n;) {
+    u32 c = L8(src + i++), more = c < 0x80 ? 0 : c >= 0xc2 && c < 0xe0 ? 1 : (c & 0xf0) == 0xe0 ? 2 : c >= 0xf0 && c < 0xf5 ? 3 : 9;
+    if (more == 9) c = 0xfffd; else { if (more) c &= 0x3fu >> more; for (; more; more--) { if (i >= n || (L8(src + i) & 0xc0) != 0x80) { c = 0xfffd; break; } c = c << 6 | (L8(src + i++) & 0x3fu); } }
+    u32 units = c > 0xffff ? 2 : 1; if (dst) { if (out + units > room) return 0xffffffffu; if (units == 2) { S16(dst + 2 * out, 0xd800 + ((c - 0x10000) >> 10)); S16(dst + 2 * out + 2, 0xdc00 + ((c - 0x10000) & 0x3ff)); } else S16(dst + 2 * out, c); }
+    out += units;
+  }
+  return out;
+}
+u32 pk_wide_utf8(u32 src, u32 n, u32 dst, u32 room) {
+  u32 out = 0;
+  for (u32 i = 0; i < n; i++) {
+    u32 c = L16(src + 2 * i); if (c >= 0xd800 && c < 0xdc00 && i + 1 < n && (L16(src + 2 * i + 2) & 0xfc00) == 0xdc00) c = 0x10000 + ((c - 0xd800) << 10) + (L16(src + 2 * ++i) - 0xdc00u); else if ((c & 0xf800) == 0xd800) c = 0xfffd;
+    u32 k = c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+    if (dst) { if (out + k > room) return 0xffffffffu; S8(dst + out, utf8_first[k] | c >> 6 * (k - 1)); for (u32 j = 1; j < k; j++) S8(dst + out + j, 0x80 | (c >> 6 * (k - 1 - j) & 0x3f)); }
+    out += k;
+  }
+  return out;
+}
 API(kernel32, MultiByteToWideChar, 6) {
   u32 cp = A(0), src = A(2), dst = A(4); int n = (int)A(3), nd = (int)A(5);
+  if (cp == 65001) {
+    u32 l = 0; if (n < 0) { while (L8(src + l)) l++; l++; } else l = (u32)n;
+    u32 r = pk_utf8_wide(src, l, nd ? dst : 0, (u32)nd); if (r == 0xffffffffu) { pk_last_error = 122; return 0; } return r;
+  }
   if (cp != 0 && cp != 1252) return 0;
   int len;
   if (n < 0) { len = 0; while (L8(src + (u32)len)) len++; len++; } else len = n;
@@ -414,6 +464,10 @@ API(kernel32, MultiByteToWideChar, 6) {
 }
 API(kernel32, WideCharToMultiByte, 8) {
   u32 cp = A(0), src = A(2), dst = A(4), used = A(7); int n = (int)A(3), nd = (int)A(5);
+  if (cp == 65001) {
+    u32 l = 0; if (n < 0) { while (L16(src + 2 * l)) l++; l++; } else l = (u32)n;
+    u32 r = pk_wide_utf8(src, l, nd ? dst : 0, (u32)nd); if (r == 0xffffffffu) { pk_last_error = 122; return 0; } return r;
+  }
   if (cp != 0 && cp != 1252) return 0;
   int len; if (n < 0) { len = 0; while (L16(src + 2u * (u32)len)) len++; len++; } else len = n;
   if (!dst || nd == 0) { if (used) S8(used, 0); return (u32)len; }
@@ -730,3 +784,7 @@ API(kernel32, GetProcAddress, 2) {
   }
   return win_token(dll, name);
 }
+
+/* The clock is always fine enough. */
+API(winmm, timeBeginPeriod, 1) { (void)A(0); return 0; }
+API(winmm, timeEndPeriod, 1) { (void)A(0); return 0; }

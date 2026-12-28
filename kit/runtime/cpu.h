@@ -8,6 +8,8 @@ typedef uint32_t u32; typedef int32_t i32; typedef uint64_t u64; typedef int64_t
 typedef uint16_t u16; typedef int16_t i16; typedef uint8_t u8; typedef int8_t i8;
 typedef unsigned __int128 u128;
 
+#include "sse.h"
+
 typedef struct {
   u32 r[8];        /* eax ecx edx ebx esp ebp esi edi */
   double st[8];    /* x87 stack: st[d-1] is st(0) */
@@ -18,11 +20,19 @@ typedef struct {
   u64 mm[8];       /* MMX registers. The real ones share space with x87; games always run emms in between */
   long budget;     /* loop limit, used by the gate only */
   u32 ra;          /* return address that the last ret took off the stack */
+  XM xm[8];        /* SSE registers */
+  u32 mxcsr;       /* ... and their control word: 0x1f80 at the start of a thread */
 } C;
 
 enum { WHY_DIV = 1, WHY_POINTER, WHY_CODEWRITE, WHY_BIG, WHY_FPSTACK, WHY_LOOP, WHY_IMPORT, WHY_UNTRANSLATED, WHY_SEGMENT, WHY_STACK, WHY_N };
 _Noreturn void pk_trap(int why, u32 addr);      /* never returns */
+#define GET
+#define PUT
+#ifdef PK_GENERATED                            /* translated code: M never moves once the game runs, so the compiler need not look again after each write */
+extern u8 *const M;
+#else
 extern u8 *M;                                   /* guest address a lives at M + a */
+#endif
 
 /* Interface between generated code and the runtime. The gate and the game each implement these. */
 typedef void (*PkFn)(C *);
@@ -42,10 +52,13 @@ static inline void pk_rdtsc(C *c) { (void)c; pk_trap(WHY_SEGMENT, 2); }
 #define pk_write(a, n) ((void)0)
 #define BUDGET
 static inline u32 pk_fs(C *c, u32 off) { return c->fs + off; }
-static inline void pk_cpuid(C *c) {             /* a Pentium II that says it has no MMX: the game then picks its plain versions */
+static inline void pk_cpuid(C *c) {             /* a Pentium II that says it has no MMX: the game then picks its plain versions.
+                                                   Programs that need SSE (recomp.py --sse) see a Pentium III */
   u32 f = c->r[0]; c->r[0] = c->r[1] = c->r[2] = c->r[3] = 0;
   if (f == 0) { c->r[0] = 1; c->r[3] = 0x756e6547; c->r[2] = 0x49656e69; c->r[1] = 0x6c65746e; }        /* GenuineIntel */
-#ifdef PK_MMX
+#if defined PK_SSE
+  if (f == 1) { c->r[0] = 0x673; c->r[2] = 0x03808111; }                                /* ... with MMX, fxsr and SSE, not SSE2 */
+#elif defined PK_MMX
   if (f == 1) { c->r[0] = 0x633; c->r[2] = 0x00808111; }                                /* ... and MMX */
 #else
   if (f == 1) { c->r[0] = 0x633; c->r[2] = 0x8111; }                                                   /* fpu tsc cx8 cmov */
@@ -60,6 +73,8 @@ static inline void S8(u32 a, u32 v) { pk_write(a, 1); M[a] = (u8)v; }
 static inline void S16(u32 a, u32 v) { u16 x = (u16)v; pk_write(a, 2); memcpy(M + a, &x, 2); }
 static inline void S32(u32 a, u32 v) { pk_write(a, 4); memcpy(M + a, &v, 4); }
 static inline void S64(u32 a, u64 v) { pk_write(a, 8); memcpy(M + a, &v, 8); }
+static inline XM pk_x128(u32 a) { XM v; pk_read(a, 16); memcpy(&v, M + a, 16); return v; }
+static inline void S128(u32 a, XM v) { pk_write(a, 16); memcpy(M + a, &v, 16); }
 static inline double F32(u32 a) { float f; pk_read(a, 4); memcpy(&f, M + a, 4); return f; }
 static inline double F64(u32 a) { double f; pk_read(a, 8); memcpy(&f, M + a, 8); return f; }
 static inline void SF32(u32 a, double d) { float f = (float)d; pk_write(a, 4); memcpy(M + a, &f, 4); }
@@ -141,6 +156,7 @@ static inline double pk_fp(C *c, double v) { return c->cw & 0x300 ? v : pk_cut(c
 /* A value on its way to a 32-bit variable. The plain (float) conversion rounds to nearest; only the other modes need help. */
 static inline double pk_f32(C *c, double v) { return c->cw & 0xc00 ? pk_cut(c, v) : v; }
 static inline i32 toi32(C *c, double v) { v = pk_round(c, v); return v >= -2147483648.0 && v <= 2147483647.0 ? (i32)v : INT32_MIN; }
+static inline i32 toi16(C *c, double v) { v = pk_round(c, v); return v >= -32768.0 && v <= 32767.0 ? (i32)v : -32768; }
 static inline i64 toi64(C *c, double v) { v = pk_round(c, v); return v >= -9223372036854775808.0 && v < 9223372036854775808.0 ? (i64)v : INT64_MIN; }
 #define TOI32(v) toi32(c, v)
 #define TOI64(v) toi64(c, v)
@@ -154,9 +170,13 @@ static inline i64 toi64(C *c, double v) { v = pk_round(c, v); return v >= -92233
 #define POPF(v) do { u32 v_ = (v); cf = v_ & 1; pf = v_ >> 2 & 1; zf = v_ >> 6 & 1; sf = v_ >> 7 & 1; of = v_ >> 11 & 1; df = v_ & 0x400 ? -1 : 1; c->ef = v_ & 0x200000; } while (0)
 
 /* fnsave/frstor: the 108-byte layout, with the parts we model */
-static inline void pk_fnsave(C *c, u32 a, u32 sw) {
+static inline void pk_env(C *c, u32 a, u32 sw) {
   u32 tags = 0xffff; for (int i = 0; i < c->d; i++) tags &= ~(3u << 2 * (8 - c->d + i));
   S32(a, 0xffff0000u | c->cw); S32(a + 4, 0xffff0000u | sw); S32(a + 8, 0xffff0000u | tags); for (u32 i = 12; i < 28; i += 4) S32(a + i, 0);
+}
+static inline void pk_fnstenv(C *c, u32 a, u32 sw) { pk_env(c, a, sw); c->cw |= 0x3f; }
+static inline void pk_fnsave(C *c, u32 a, u32 sw) {
+  pk_env(c, a, sw);
   for (int i = 0; i < 8; i++) SF80(a + 28 + 10 * (u32)i, i < c->d ? c->st[c->d - 1 - i] : 0); c->d = 0; c->cw = 0x37f;
 }
 static inline void pk_frstor(C *c, u32 a) {
@@ -184,6 +204,11 @@ MMOP(punpcklwd, 4, W, i & 1 ? b.W[i / 2] : a.W[i / 2]) MMOP(punpckhwd, 4, W, i &
 MMOP(punpckldq, 2, D, i ? b.D[0] : a.D[0]) MMOP(punpckhdq, 2, D, i ? b.D[1] : a.D[1])
 static inline u64 mm_pand(u64 a, u64 b) { return a & b; } static inline u64 mm_por(u64 a, u64 b) { return a | b; }
 static inline u64 mm_pxor(u64 a, u64 b) { return a ^ b; } static inline u64 mm_pandn(u64 a, u64 b) { return ~a & b; }
+MMOP(pcmpgtb, 8, b, a.b[i] > b.b[i] ? -1 : 0) MMOP(paddusb, 8, B, (u8)(a.B[i] + b.B[i] > 255 ? 255 : a.B[i] + b.B[i])) MMOP(psubusb, 8, B, (u8)(a.B[i] > b.B[i] ? a.B[i] - b.B[i] : 0))
+MMOP(pminub, 8, B, a.B[i] < b.B[i] ? a.B[i] : b.B[i]) MMOP(pmaxub, 8, B, a.B[i] > b.B[i] ? a.B[i] : b.B[i]) MMOP(pminsw, 4, w, a.w[i] < b.w[i] ? a.w[i] : b.w[i]) MMOP(pmaxsw, 4, w, a.w[i] > b.w[i] ? a.w[i] : b.w[i])
+MMOP(pavgb, 8, B, (u8)((a.B[i] + b.B[i] + 1) >> 1)) MMOP(pavgw, 4, W, (u16)((a.W[i] + b.W[i] + 1) >> 1)) MMOP(pmulhuw, 4, W, (u16)((u32)a.W[i] * b.W[i] >> 16))
+static inline u64 mm_paddq(u64 a, u64 b) { return a + b; } static inline u64 mm_psubq(u64 a, u64 b) { return a - b; } static inline u64 mm_pmuludq(u64 a, u64 b) { return (a & 0xffffffffu) * (b & 0xffffffffu); }
+static inline u64 mm_psadbw(u64 a_, u64 b_) { MM a, b; a.q = a_; b.q = b_; u64 o = 0; for (int i = 0; i < 8; i++) o += (u64)(a.B[i] > b.B[i] ? a.B[i] - b.B[i] : b.B[i] - a.B[i]); return o; }
 #define MMSH(name, n, f, w, expr, over) static inline u64 mm_##name(u64 a_, u64 k) { MM a, o; a.q = a_; for (int i = 0; i < n; i++) o.f[i] = k < w ? expr : over; return o.q; }
 MMSH(psllw, 4, W, 16, (u16)(a.W[i] << k), 0) MMSH(pslld, 2, D, 32, a.D[i] << k, 0) MMSH(psrlw, 4, W, 16, (u16)(a.W[i] >> k), 0) MMSH(psrld, 2, D, 32, a.D[i] >> k, 0)
 MMSH(psraw, 4, w, 16, (i16)(a.w[i] >> k), (i16)(a.w[i] >> 15)) MMSH(psrad, 2, d, 32, a.d[i] >> k, a.d[i] >> 31)

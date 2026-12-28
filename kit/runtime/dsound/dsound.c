@@ -1,4 +1,5 @@
 /* DirectSound 8 buffers in guest memory. dsound.c keeps the guest state; mixer.c mixes. */
+#include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include "com.h"
@@ -82,12 +83,26 @@ static u32 ds_create(C *c) {
   u32 o = com_new(&sound_kind, (u32)sizeof(Sound)); if (!o) return 0x8007000eu;
   S32(out, o); return 0;
 }
+static u32 call_guest(C *c, u32 fn, int n, const u32 *args) {
+  u32 sp = c->r[4], ns = sp - 4u * (u32)(n + 1);
+  S32(ns, PK_TOKENS); for (int i = 0; i < n; i++) S32(ns + 4 + 4 * (u32)i, args[i]);
+  c->r[4] = ns; pk_call(c, fn);
+  u32 r = c->r[0]; c->r[4] = sp; return r;
+}
+/* One sound card, the usual one: whatever the Mac plays through. */
+static u32 ds_enumerate(C *c) {
+  u32 cb = A(0), user = A(1); if (!cb) return 0x80070057u;
+  u32 t = pk_guest_alloc(32, 1); if (!t) return 0x8007000eu;
+  strcpy((char *)M + t, "Primary Sound Driver"); u32 args[4] = {0, t, t + 24, user}; call_guest(c, cb, 4, args);
+  pk_guest_free(t); return 0;
+}
 static void reg_dsound(void) __attribute__((constructor));
 static void reg_dsound(void) {
   pk_at_picture(reap);
   win_add("dsound", "#11", 3, ds_create);
   win_add("dsound", "DirectSoundCreate8", 3, ds_create);
   win_add("dsound", "DirectSoundCreate", 3, ds_create);
+  win_add("dsound", "DirectSoundEnumerateA", 2, ds_enumerate);
 }
 static u32 sound_call(C *c, int k) {
   if (k < 3) return com_basic(c, &sound_kind, k);
@@ -111,7 +126,13 @@ static u32 sound_call(C *c, int k) {
     default: pk_die("DirectSound method %s is not written yet", sound_methods[k].name); return 0;
   }
 }
+/* PK_SOUNDLOG: what the game asks of its sounds, but for where they play (it asks that all the time). */
+static int sound_log(void) { static int on = -1; if (on < 0) on = getenv("PK_SOUNDLOG") != 0; return on; }
 static u32 sbuffer_call(C *c, int k) {
+  if (sound_log() && k > 2 && k != 4 && k != 9 && k != 19) {
+    SoundBuffer *b = (SoundBuffer *)(M + A(0));
+    fprintf(stderr, "sound %u.%u: %x %s %d %d %d (%u bytes, %u Hz x%u, volume %d)\n", pk_clock_pictures() + 1, pk_clock_read() - 5000000u, A(0), sbuffer_methods[k].name, (int)A(1), (int)A(2), (int)A(3), b->size, b->freq, b->channels, (int)b->volume);
+  }
   if (k == 0) { u32 q = notify_of(A(0), A(1)); if (q) { if (A(2)) S32(A(2), q); return 0; } }
   if (k < 3) return com_basic(c, &sbuffer_kind, k);
   pk_mark_sound_thread();
@@ -154,16 +175,19 @@ static u32 sbuffer_call(C *c, int k) {
           notify_fire(b, adv);
           if (b->playing && !b->loop && adv >= b->size) b->playing = 0;
         }
-        if (p) S32(p, (b->playing ? 1u : 0u) | (b->loop ? 2u : 0u)); return 0;
+        if (p) S32(p, b->playing ? 1u | (b->loop ? 2u : 0u) : 0u); return 0;
       }
-      st = b->voice >= 0 ? audio_voice_status(b->voice) : b->loop ? 2u : 0u;
+      st = b->voice >= 0 ? audio_voice_status(b->voice) : 0u;
+      if (!(st & 1)) st = 0;                                        /* a sound that was stopped does not loop either */
       if (p) S32(p, st); return 0;
     }
     case 11: {                                                      /* Lock */
       u32 off = A(1), bytes = A(2), p1 = A(3), n1 = A(4), p2 = A(5), n2 = A(6);
-      if (off > b->size) off = b->size; if (bytes > b->size - off) bytes = b->size - off;
-      if (p1) S32(p1, b->data + off); if (n1) S32(n1, bytes);
-      if (p2) S32(p2, 0); if (n2) S32(n2, 0); return 0;
+      if (A(7) & 1) { u32 pos = b->voice >= 0 && audio_active() ? audio_voice_position(b->voice) : 0; off = pos % b->size; }      /* from where it plays */
+      if (off > b->size) off = b->size; if (A(7) & 2 || bytes > b->size) bytes = b->size;
+      u32 first = bytes > b->size - off ? b->size - off : bytes, rest = p2 ? bytes - first : 0;                          /* the end, and on from the start */
+      if (p1) S32(p1, b->data + off); if (n1) S32(n1, first);
+      if (p2) S32(p2, rest ? b->data : 0); if (n2) S32(n2, rest); return 0;
     }
     case 12: {                                                      /* Play */
       u32 now = pk_clock_read(), flags = A(3) & 1;

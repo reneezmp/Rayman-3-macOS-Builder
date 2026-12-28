@@ -5,6 +5,7 @@
 #include <strings.h>
 #include <math.h>
 #include "com.h"
+#include "game.h"
 #include "dinput.h"
 
 static const ComMethod input_methods[] = {
@@ -20,8 +21,9 @@ static u32 input_call(C *c, int k), inputdevice_call(C *c, int k);
 static ComKind input_kind = {"Input", input_methods, 11, input_call, 0, 0, 1 + 176, 0, 0};
 static ComKind inputdevice_kind = {"InputDevice", inputdevice_methods, 32, inputdevice_call, 0, 0, 1 + 187, 0, 0};
 
-typedef struct { ComHeader h; } Input;
-typedef struct { ComHeader h; u32 input, type, acquired, instance; } InputDevice;
+typedef struct { ComHeader h; u32 wide; } Input;                /* wide: the program took the interface whose names are UTF-16 */
+typedef struct { ComHeader h; u32 wide, input, type, acquired, instance, sequence, nqueue; u8 last[256]; u16 queue[256]; } InputDevice;      /* queue: key | 0x100 if it went down */
+static int xinput(void) { static int is = -1; if (is < 0) { is = 0; for (int i = 0; pk_game.modules[i]; i++) is |= !strncmp(pk_game.modules[i], "xinput", 6); } return is; }
 
 static const u32 pad_guid[4] = {0x52334d50u, 0x4d504431u, 0x1a2b3c4du, 0x5e6f7081u};
 static PkPadState pad;
@@ -40,6 +42,35 @@ static int is_hidden(void) {
 }
 static PkPad set = {.enabled = 1, .menu_swap = 2, .dead_percent = 15}; static int dead = 4915, menu_swapped;
 void pk_pad_settings(const PkPad *p) { set = *p; dead = p->dead_percent * 32767 / 100; if (dead < 0 || dead > 30000) dead = 4915; }
+/* The style. */
+static int style = -1;
+static int style_named(const char *s) { return !strncasecmp(s, "nintendo", 8) ? PK_PAD_NINTENDO : !strncasecmp(s, "xbox", 4) ? PK_PAD_XBOX : PK_PAD_AUTOMATIC; }
+static void style_file(char *out, size_t n) { snprintf(out, n, "%s/controller.txt", pk_owner_dir); }
+int pk_pad_style(void) {
+  if (style >= 0) return style;
+  const char *e = getenv("PK_PAD_STYLE"); if (e && *e) return style = style_named(e);
+  char p[4200], line[32] = ""; style_file(p, sizeof p); FILE *f = pk_owner_dir[0] ? fopen(p, "r") : 0; if (f) { if (!fgets(line, sizeof line, f)) line[0] = 0; fclose(f); }
+  return style = style_named(line);
+}
+void pk_pad_choose(int s) {
+  static const char *const word[3] = {"automatic", "nintendo", "xbox"}; if (s < 0 || s > 2) return; style = s;
+  char p[4200]; style_file(p, sizeof p); FILE *f = pk_owner_dir[0] ? fopen(p, "w") : 0; if (f) { fprintf(f, "%s\n", word[s]); fclose(f); }
+}
+int pk_pad_letters(void) { int s = pk_pad_style(); return s == PK_PAD_NINTENDO || (s == PK_PAD_AUTOMATIC && pk_pad_nintendo); }
+const char *pk_pad_name(int button) {
+  static const char *const names[2][16] = {
+    {"A", "B", "X", "Y", "LB", "RB", "LT", "RT", "Left Stick", "Right Stick", "Start", "Back", "D-Pad Up", "D-Pad Down", "D-Pad Left", "D-Pad Right"},
+    {"B", "A", "Y", "X", "L", "R", "ZL", "ZR", "Left Stick", "Right Stick", "+", "-", "D-Pad Up", "D-Pad Down", "D-Pad Left", "D-Pad Right"} };
+  return button < 0 || button > 15 ? "" : names[pk_pad_letters()][button];
+}
+static int in_use;
+int pk_pad_in_use(void) { return in_use; }
+static void keys_touched(const u8 *k) { static u8 before[256]; for (int i = 0; i < 256; i++) { if (k[i] & ~before[i] & 0x80) in_use = 0; before[i] = k[i]; } }
+static void mouse_touched(const int *moved, const u8 *buttons) { if (abs(moved[0]) + abs(moved[1]) > 7 || moved[2] || buttons[0] | buttons[1] | buttons[2]) in_use = 0; }      /* a push against the table is not playing */
+static void pad_touched(void) {
+  int far = 12000;
+  if (pad.btn || pad.lt > 60 || pad.rt > 60 || abs(pad.lx) > far || abs(pad.ly) > far || abs(pad.rx) > far || abs(pad.ry) > far) in_use = 1;
+}
 static int pad_control(const char *name) {
   static const struct { const char *name; int control; } t[] = {
     {"A", P_A}, {"B", P_B}, {"X", P_X}, {"Y", P_Y}, {"LB", P_LB}, {"RB", P_RB},
@@ -107,10 +138,10 @@ static void pad_apply_events(PkPadState *s) {
     }
   }
 }
-/* Actions go by the place of a button, so that jumping is the lower one on every controller. In menus, Nintendo players confirm with A, on the right, and go back with B.
+/* Actions go by the place of a button, so that jumping is the lower one on every controller. In menus, players with Nintendo's letters confirm with A, on the right, and go back with B.
    PkPad.in_menu tells whether one is open. The change waits until both buttons are up: the press that closes a menu must not become a roll. */
 static void pad_menu(void) {
-  int want = set.in_menu && set.in_menu() && (set.menu_swap == 1 || (set.menu_swap == 2 && pk_pad_nintendo));
+  int want = set.in_menu && set.in_menu() && (set.menu_swap == 1 || (set.menu_swap == 2 && pk_pad_letters()));
   if (want != menu_swapped && !(pad.btn & 0x3000)) menu_swapped = want;
 }
 static void pad_poll_raw(void) {
@@ -120,7 +151,7 @@ static void pad_poll_raw(void) {
   if (!set.enabled || !pk_window_active()) { memset(&pad, 0, sizeof pad); return; }
   if (!pk_pad_read(&pad)) memset(&pad, 0, sizeof pad);
 }
-static void pad_poll(void) { pad_poll_raw(); pad_menu(); }
+static void pad_poll(void) { pad_poll_raw(); pad_touched(); pad_menu(); }
 static int pad_down(int i) {
   static const u16 mask[10] = {0x1000, 0x2000, 0x4000, 0x8000, 0x0100, 0x0200, 0, 0, 0x0040, 0x0080};
   if (i < 2 && ((set.swap_ab != 0) ^ menu_swapped)) i ^= 1; else if (i > 1 && i < 4 && set.swap_xy) i ^= 1;
@@ -136,7 +167,11 @@ static int pad_axis(int v, int inv) {
 /* For what games take from the keyboard only, such as their menus: a button also presses a key (PkPad.keys). */
 static void pad_inject(u8 *k) {
   static const u16 fixed[6] = {0x0001, 0x0002, 0x0004, 0x0008, 0x0010, 0x0020}; static const u8 button[4] = {0, 1, 4, 5};
-  for (int i = 0; i < 10; i++) if (set.keys[i] && (i < 6 ? (pad.btn & fixed[i]) != 0 : pad_down(button[i - 6]))) k[set.keys[i]] = 0x80;
+  int menu = set.in_menu && set.in_menu();
+  for (int i = 0; i < 10; i++) {
+    if (!(i < 6 ? (pad.btn & fixed[i]) != 0 : pad_down(button[i - 6]))) continue;
+    if (set.keys[i]) k[set.keys[i]] = 0x80; if (menu && set.menu_keys[i]) k[set.menu_keys[i]] = 0x80;
+  }
 }
 static u32 call_guest(C *c, u32 target, u32 a0, u32 a1) {
   u32 keep[8]; memcpy(keep, c->r, sizeof keep);
@@ -149,32 +184,80 @@ static u32 call_guest(C *c, u32 target, u32 a0, u32 a1) {
 static void guid11(u32 p, const u32 *q) {
   S32(p, q[0]); S16(p + 4, q[1]); S16(p + 6, q[2]); for (int i = 0; i < 8; i++) S8(p + 8 + (u32)i, q[3] >> (8 * i));
 }
-static u32 device_instance(u32 p, int type) {
-  for (int i = 0; i < 0x244; i++) S8(p + (u32)i, 0);
-  S32(p, 0x244);
+/* A name in a structure: letters of one byte, or of two for the UTF-16 interface. */
+static void put_name(u32 p, const char *s, int wide) { for (u32 i = 0; s[i]; i++) if (wide) S16(p + 2 * i, (u8)s[i]); else S8(p + i, (u8)s[i]); }
+static void instance_names(u32 p, const char *s, int wide) { put_name(p + 40, s, wide); put_name(p + (wide ? 560 : 300), s, wide); }
+static u32 instance_size(int wide) { return wide ? 1100 : 580; }
+static int wide_guid(u32 p) { return p && L32(p) == 0xbf798031u; }      /* IID_IDirectInput8W; ...30 is the one with bytes */
+static u32 device_instance(u32 p, int type, int wide) {
+  memset(M + p, 0, instance_size(wide)); S32(p, instance_size(wide));
   S32(p + 4, type == 0 ? 0x6f1d2b60u : 0x6f1d2b61u);
   S16(p + 8, 0x11cf); S16(p + 10, 0xd5a0);
   static const u8 d4[8] = {0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0, 0};
   for (int i = 0; i < 8; i++) S8(p + 12 + (u32)i, d4[i]);
   S32(p + 36, type == 0 ? 0x12u : 0x13u);
-  const char *nm = type == 0 ? "Mouse" : "Keyboard";
-  for (int i = 0; nm[i]; i++) S8(p + 40 + (u32)i, (u8)nm[i]);
-  for (int i = 0; nm[i]; i++) S8(p + 300 + (u32)i, (u8)nm[i]);
+  instance_names(p, type == 0 ? "Mouse" : "Keyboard", wide);
   return p;
 }
-static void pad_instance(u32 p) {
-  for (int i = 0; i < 0x244; i++) S8(p + (u32)i, 0);
-  S32(p, 0x244);
+static void pad_instance(u32 p, int wide) {
+  memset(M + p, 0, instance_size(wide)); S32(p, instance_size(wide));
   for (int i = 0; i < 4; i++) { S32(p + 4 + 4u * (u32)i, pad_guid[i]); S32(p + 20 + 4u * (u32)i, pad_guid[i]); }
   S32(p + 36, 0x215);
-  for (int i = 0; i < 7; i++) { S8(p + 40 + (u32)i, (u8)"Gamepad"[i]); S8(p + 300 + (u32)i, (u8)"Gamepad"[i]); }
+  instance_names(p, "Gamepad", wide);
 }
 static int same_guid(u32 p, const u32 *g) { return p && L32(p) == g[0] && L32(p + 4) == g[1] && L32(p + 8) == g[2] && L32(p + 12) == g[3]; }
 API(dinput8, DirectInput8Create, 5) {
   u32 out = A(3); if (!out) return 0x80070057u;
   u32 o = com_new(&input_kind, (u32)sizeof(Input)); if (!o) return 0x8007000eu;
-  S32(out, o); return 0;
+  ((Input *)(M + o))->wide = (u32)wide_guid(A(2)); S32(out, o); return 0;
 }
+/* CoCreateInstance finds DirectInput by its number. */
+static int com_dinput(u32 guid, u32 as, u32 out) {
+  static const u32 id[4] = {0x25e609e4u, 0x11cfb259u, 0x4544c7bfu, 0x00005453u}; if (!same_guid(guid, id)) return 0;
+  u32 o = com_new(&input_kind, (u32)sizeof(Input)); if (!o) pk_die("out of guest memory"); ((Input *)(M + o))->wide = (u32)wide_guid(as); S32(out, o); return 1;
+}
+static void __attribute__((constructor)) com_known(void) { pk_com_maker(com_dinput); }
+/* What a keyboard and a mouse have, for EnumObjects: place in the data, kind, name. */
+static const char *const key_names[256] = {
+  [1] = "Esc", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "Backspace", "Tab", "Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P", "[", "]", "Enter", "Ctrl", "A", "S", "D", "F", "G", "H", "J", "K", "L", ";", "'", "`",
+  "Shift", "\\", "Z", "X", "C", "V", "B", "N", "M", ",", ".", "/", "Right Shift", "Num *", "Alt", "Space", "Caps Lock", "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "Num Lock", "Scroll Lock",
+  "Num 7", "Num 8", "Num 9", "Num -", "Num 4", "Num 5", "Num 6", "Num +", "Num 1", "Num 2", "Num 3", "Num 0", "Num Del", [0x56] = "\\", [0x57] = "F11", "F12", [0x64] = "F13", "F14", "F15",
+  [0x9c] = "Num Enter", "Right Ctrl", [0xb5] = "Num /", [0xb7] = "Prnt Scrn", "Right Alt", [0xc5] = "Pause", [0xc7] = "Home", "Up", "Page Up", [0xcb] = "Left", [0xcd] = "Right", [0xcf] = "End", "Down", "Page Down", "Insert", "Delete" };
+static u32 enum_objects(C *c, u32 type, u32 cb, u32 user, u32 want, int wide) {
+  u32 size = wide ? 576 : 316;
+  static const char *const mouse[11] = {"X-axis", "Y-axis", "Wheel", "Button 0", "Button 1", "Button 2", "Button 3", "Button 4", "Button 5", "Button 6", "Button 7"};
+  if (type == 2) pk_die("EnumObjects of a controller is not written yet");
+  u32 p = pk_guest_alloc(size, 1); if (!p) return 0x8007000eu;
+  static const u32 rest[3] = {0x11cfc9f3u, 0x4544c7bfu, 0x00005453u};      /* GUID_XAxis and its brothers begin with A36D02E0, E1, E2; a button is F0, a key 55728220 */
+  for (u32 i = 0; i < (type ? 256u : 11u); i++) {
+    const char *name = type ? key_names[i] : mouse[i]; u32 what = type || i > 2 ? 4 : 1; if (!name || (want && !(what & want))) continue;
+    memset(M + p, 0, size); S32(p, size); S32(p + 4, type ? 0x55728220u : i > 2 ? 0xa36d02f0u : 0xa36d02e0u + i); S32(p + 8, type ? 0x11cfd33cu : rest[0]); S32(p + 12, rest[1]); S32(p + 16, rest[2]);
+    S32(p + 20, type ? i : i > 2 ? 9 + i : 4 * i); S32(p + 24, what | (type ? i : i > 2 ? i - 3 : i) << 8); put_name(p + 32, name, wide);
+    if (!call_guest(c, cb, p, user)) break;
+  }
+  pk_guest_free(p); return 0;
+}
+/* The keys that changed since the last time, one after the other, the way DirectInput hands them over. */
+static u32 device_data(C *c, InputDevice *d) {
+  u32 size = A(1), out = A(2), count = A(3), peek = A(4) & 1; if (!count || d->type != 1) { if (count) S32(count, 0); return 0; }
+  u8 now[256]; pk_keyboard_copy(now, 256); keys_touched(now); pad_poll(); pad_inject(now);
+  for (u32 i = 0; i < 256; i++) if ((now[i] ^ d->last[i]) & 0x80 && d->nqueue < 256) { d->queue[d->nqueue++] = (u16)(i | (now[i] & 0x80 ? 0x100 : 0)); d->last[i] = now[i]; }
+  u32 n = L32(count) < d->nqueue ? L32(count) : d->nqueue;
+  if (out) for (u32 i = 0; i < n; i++) { u32 q = out + i * size; S32(q, d->queue[i] & 0xff); S32(q + 4, d->queue[i] >> 8 ? 0x80 : 0); S32(q + 8, pk_clock_ms()); S32(q + 12, ++d->sequence); if (size >= 20) S32(q + 16, 0); }
+  if (!peek) { d->nqueue -= n; memmove(d->queue, d->queue + n, d->nqueue * 2); }
+  S32(count, n); return 0;
+}
+/* ---- XInput: the same controller, as programs of 2006 and later ask for it ---- */
+static u32 pad_state(u32 i, u32 p) {
+  static PkPadState before; static u32 packet;
+  if (i || !pad_reported()) return 1167;                            /* ERROR_DEVICE_NOT_CONNECTED */
+  pad_poll(); if (!p) return 0; if (memcmp(&before, &pad, sizeof pad)) { before = pad; packet++; }
+  u32 b = pad.btn & 0x3ff; for (int k = 0; k < 4; k++) if (pad_down(k)) b |= 0x1000u << k;
+  S32(p, packet); S16(p + 4, b); S8(p + 6, pad.lt); S8(p + 7, pad.rt); S16(p + 8, pad.lx); S16(p + 10, pad.ly); S16(p + 12, set.invert_x ? ~pad.rx : pad.rx); S16(p + 14, set.invert_y ? ~pad.ry : pad.ry); return 0;
+}
+static u32 pad_shake(u32 i, u32 p) { if (i || !pad_reported()) return 1167; if (p && !is_hidden()) pk_pad_rumble(L16(p) / 65535.0, L16(p + 2) / 65535.0); return 0; }
+API(xinput9_1_0, XInputGetState, 2) { return pad_state(A(0), A(1)); }
+API(xinput9_1_0, XInputSetState, 2) { return pad_shake(A(0), A(1)); }
 static u32 input_call(C *c, int k) {
   if (k < 3) return com_basic(c, &input_kind, k);
   switch (k) {
@@ -182,18 +265,19 @@ static u32 input_call(C *c, int k) {
       u32 guid = A(1), out = A(2); if (!guid || !out) return 0x80070057u;
       int type = same_guid(guid, pad_guid) ? 2 : L32(guid) == 0x6f1d2b61u ? 1 : 0;
       u32 o = com_new(&inputdevice_kind, (u32)sizeof(InputDevice)); if (!o) return 0x8007000eu;
-      InputDevice *d = (InputDevice *)(M + o); d->input = A(0); d->type = (u32)type;
+      InputDevice *d = (InputDevice *)(M + o); d->input = A(0); d->type = (u32)type; d->wide = ((Input *)(M + A(0)))->wide;
       S32(out, o); return 0;
     }
     case 4: {                                                       /* EnumDevices */
       u32 cls = A(1), cb = A(2), user = A(3); if (!cb) return 0;
-      u32 buf = pk_guest_alloc(0x244, 0); if (!buf) return 0x8007000eu;
+      int wide = (int)((Input *)(M + A(0)))->wide; u32 buf = pk_guest_alloc(instance_size(wide), 0); if (!buf) return 0x8007000eu;
       int stop = 0;
-      if ((cls == 0 || cls == 2) && !stop) { device_instance(buf, 0); stop = !call_guest(c, cb, buf, user); }
-      if ((cls == 0 || cls == 3) && !stop) { device_instance(buf, 1); stop = !call_guest(c, cb, buf, user); }
-      if ((cls == 0 || cls == 4) && !stop && pad_reported()) { pad_instance(buf); stop = !call_guest(c, cb, buf, user); }
+      if ((cls == 0 || cls == 2) && !stop) { device_instance(buf, 0, wide); stop = !call_guest(c, cb, buf, user); }
+      if ((cls == 0 || cls == 3) && !stop) { device_instance(buf, 1, wide); stop = !call_guest(c, cb, buf, user); }
+      if ((cls == 0 || cls == 4) && !stop && !xinput() && pad_reported()) { pad_instance(buf, wide); stop = !call_guest(c, cb, buf, user); }
       pk_guest_free(buf); return 0;
     }
+    case 7: return 0;                                               /* Initialize */
     default: pk_die("DirectInput method %s is not written yet", input_methods[k].name); return 0;
   }
 }
@@ -210,6 +294,8 @@ static u32 inputdevice_call(C *c, int k) {
       for (int i = 0; i < 11; i++) S32(p + 4u * (u32)i, v[i]);
       return 0;
     }
+    case 4: return enum_objects(c, d->type, A(1), A(2), A(3), (int)d->wide);      /* EnumObjects */
+    case 10: return device_data(c, d);                              /* GetDeviceData */
     case 5: {                                                       /* GetProperty */
       u32 id = A(1), p = A(2); if (!p) return 0x80070057u;
       if (d->type == 2) {
@@ -241,8 +327,11 @@ static u32 inputdevice_call(C *c, int k) {
       if (p) {
         if (d->type == 1) {
           pk_keyboard_copy(M + p, n);
-          if (n == 256) { pad_poll(); pad_inject(M + p); }
-        } else memset(M + p, 0, n);
+          if (n == 256) { keys_touched(M + p); pad_poll(); pad_inject(M + p); }
+        } else {                                                    /* the mouse: right, down, wheel, then the buttons */
+          int moved[3]; u8 buttons[8]; memset(M + p, 0, n); if (n < 16) return 0x80070057u;
+          pk_mouse_want(1); pk_mouse_read(moved, buttons); mouse_touched(moved, buttons); for (int i = 0; i < 3; i++) S32(p + 4u * (u32)i, (u32)moved[i]); memcpy(M + p + 12, buttons, n < 20 ? 4 : 8);
+        }
       }
       return 0;
     }

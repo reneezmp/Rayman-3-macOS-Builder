@@ -66,6 +66,7 @@ void *pk_rest_begin(void);          /* let other guest threads run while this on
 void pk_rest_end(void *self);
 void pk_mark_sound_thread(void);    /* the thread that runs now is the one that feeds the sound */
 extern int pk_sound_paced;          /* the sound goes to a file with the fixed clock: the sound thread goes along with the pictures */
+void pk_com_maker(int (*f)(u32 guid, u32 as, u32 out));  /* for CoCreateInstance: f puts a new object of this class at out (`as`: the guest address of the interface's number) and gives back 1, or 0 if it does not know the class */
 u32 pk_clock_ms(void);
 void pk_clock_skip(void);
 extern int pk_show_waits;           /* showing a picture waits for the screen, so a game that shows pictures needs no other rest */
@@ -102,7 +103,9 @@ void pk_mode_changed(C *c, u32 cover);    /* tell the windows; cover = the windo
 u32 pk_window_dc(u32 hwnd);                 /* gdi32.c */
 int pk_dc_release(C *c, u32 hdc);
 void pk_display_mode(int *w, int *h, int *bits);    /* ddraw.c: the screen as the game set it */
+void pk_screen_room(int *w, int *h);            /* window3d: the dots that a full-screen picture has on this screen, 0 in a hidden run */
 void pk_add_mode(int w, int h);                 /* one more size that the game may ask for, such as one with the shape of this screen */
+u32 pk_reg_number(const char *key, const char *name);      /* registry.c: a number as the game will find it, 0 if it is not there */
 
 /* Declares a DLL, name and argument count once. Dispatch and the log both use it. */
 #define API(dll, name, n) \

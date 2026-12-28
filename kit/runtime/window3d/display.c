@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "d3d8.h"
+#include "display.h"
 
 static int classic, wide_setting = 1, vsync_setting = 1;
 static u32 resolution_height;                 /* 0: the window's own height */
