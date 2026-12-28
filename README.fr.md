@@ -58,10 +58,10 @@ copies, des menus et des trophées en portugais du Brésil, et les mêmes élém
 | MacBook Air, M4 | 27 | fonctionne |
 | MacBook 12 pouces, 2017, Intel Core m3 | 14 (avec OpenCore Legacy Patcher) | fonctionne |
 
-La nouvelle version a été jouée sur les deux.
+Le jeu entier a été joué du début à la fin sur le MacBook de 2017.
 
-macOS 11, 12 et 13 devraient convenir, mais personne ne les a encore essayés. Personne n’a encore joué à cette version du début à la fin non plus.
-Si vous faites l’un ou l’autre, dites-le dans une « issue », même si tout s’est bien passé.
+macOS 11, 12 et 13 devraient convenir, mais personne ne les a encore essayés.
+Si vous le faites, dites-le dans une « issue », même si tout s’est bien passé.
 
 ## En cas de problème
 Ouvrez une « issue » (en français ou en anglais) avec le modèle de votre Mac, votre version de macOS, ce que vous faisiez, et le bon fichier :

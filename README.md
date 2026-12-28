@@ -58,10 +58,10 @@ Brazilian Portuguese, and the same shared parts as our [Pharaoh builder](https:/
 | MacBook Air, M4 | 27 | works |
 | MacBook 12", 2017, Intel Core m3 | 14 (through OpenCore Legacy Patcher) | works |
 
-The new version has been played on both.
+The whole game has been played from beginning to end on the 2017 MacBook.
 
-macOS 11, 12 and 13 should work, but nobody has tried them yet. Nobody has yet played this version from beginning to end either.
-If you do either, please say so in an issue, even if everything went well.
+macOS 11, 12 and 13 should work, but nobody has tried them yet.
+If you do, please say so in an issue, even if everything went well.
 
 ## If something goes wrong
 Open an issue with your Mac's model, your macOS version, what you were doing, and the right file:
